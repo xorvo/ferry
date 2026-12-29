@@ -1,0 +1,11 @@
+[package]
+name = "ferry"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Keyboard-first preview of Ferry's personal file picker"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+crossterm = "0.28"
+ratatui = { version = "0.28", default-features = false, features = ["crossterm"] }
