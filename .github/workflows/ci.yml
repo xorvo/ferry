@@ -1,0 +1,44 @@
+name: Verify and package
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check, test and build
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --locked --release
+      - name: Install twice in isolation and smoke test the package
+        run: |
+          ./scripts/package.sh
+          export HOME="$(mktemp -d)"
+          tar -xzf dist/*.tar.gz -C "$HOME"
+          "$HOME"/ferry-*/install.sh --no-service
+          "$HOME"/ferry-*/install.sh --no-service
+          "$HOME/.local/bin/ferry" status
+          "$HOME/.local/bin/ferry" devices
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ferry-${{ matrix.os }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7

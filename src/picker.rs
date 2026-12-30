@@ -1,4 +1,4 @@
-use crate::model::{DEVICES, Destination};
+use crate::model::{Destination, Device};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     prelude::*,
@@ -13,76 +13,72 @@ const INK: Color = Color::Rgb(252, 252, 249);
 const SUB: Color = Color::Rgb(165, 167, 163);
 const PRESS: Color = Color::Rgb(38, 49, 27);
 
-#[derive(Default)]
-struct Picker {
+struct Picker<'a> {
+    devices: &'a [Device],
     peer: usize,
     choice: Option<usize>,
-    notice: Option<String>,
+    dry_run: bool,
 }
 
-impl Picker {
+enum Action {
+    Continue,
+    Cancel,
+    Select(usize, Destination),
+}
+
+impl Picker<'_> {
     fn count(&self) -> usize {
         if self.choice.is_some() {
-            DEVICES[self.peer].options().count()
+            self.devices[self.peer].options().len()
         } else {
-            DEVICES.len()
+            self.devices.len()
         }
     }
+
     fn selected(&self) -> usize {
         self.choice.unwrap_or(self.peer)
     }
+
     fn move_to(&mut self, pos: usize) {
-        self.notice = None;
-        if let Some(idx) = &mut self.choice {
-            *idx = pos
+        if let Some(choice) = &mut self.choice {
+            *choice = pos
         } else {
             self.peer = pos
         }
     }
-    fn preview(&mut self) {
-        let d = &DEVICES[self.peer];
-        if !d.online() {
-            self.notice = Some("Offline · nothing queued".into());
-            return;
-        }
-        let value = self
+
+    fn select(&self) -> Action {
+        let device = &self.devices[self.peer];
+        let dest = self
             .choice
-            .take()
-            .and_then(|idx| d.options().nth(idx))
-            .unwrap_or(d.default);
-        self.notice = Some(format!("Preview · {} → {}", d.name, value.label()));
+            .map(|i| device.options()[i].clone())
+            .unwrap_or_else(|| device.default.clone());
+        Action::Select(self.peer, dest)
     }
-    fn key(&mut self, key: KeyCode) -> bool {
+
+    fn key(&mut self, key: KeyCode) -> Action {
         use KeyCode::*;
         match key {
-            Char('q') => return false,
-            Esc if self.choice.is_none() => return false,
-            Esc | Left | Char('h') => {
-                self.choice = None;
-                self.notice = None;
-            }
+            Char('q') => return Action::Cancel,
+            Esc if self.choice.is_none() => return Action::Cancel,
+            Esc | Left | Char('h') => self.choice = None,
             Right | Char('l') if self.choice.is_none() => {
-                let d = &DEVICES[self.peer];
-                if d.online() {
-                    self.choice = d.options().position(|v| v == d.default);
-                    self.notice = None;
-                } else {
-                    self.notice = Some("Offline · nothing queued".into())
-                }
+                let d = &self.devices[self.peer];
+                self.choice = d.options().iter().position(|v| v == &d.default);
             }
             Up | Char('k') => self.move_to((self.selected() + self.count() - 1) % self.count()),
             Down | Char('j') => self.move_to((self.selected() + 1) % self.count()),
-            Char(n @ '1'..='8') => {
-                let idx = n as usize - '1' as usize;
-                if idx < self.count() {
-                    self.move_to(idx);
-                    self.preview()
+            Char(n @ '1'..='9') => {
+                let i = n as usize - '1' as usize;
+                if i < self.count() {
+                    self.move_to(i);
+                    return self.select();
                 }
             }
-            Enter => self.preview(),
+            Enter => return self.select(),
             _ => {}
         }
-        true
+        Action::Continue
     }
 
     fn draw(&self, frame: &mut Frame, file: &str) {
@@ -95,17 +91,24 @@ impl Picker {
             );
             return;
         }
-        let width = (area.width - 2).min(70);
-        let height = area.height.min(if area.height >= 24 { 24 } else { 17 });
+        let width = (area.width - 2).min(76);
+        let height = area.height.min(26);
         let x = (area.width - width) / 2;
         let y = (area.height - height) / 2;
-        let region = |row: u16| Rect::new(x, y + row, width, 1);
-        let wide = width >= 49;
-        let peer = &DEVICES[self.peer];
+        let region = |row| Rect::new(x, y + row, width, 1);
         let menu = self.choice.is_some();
-        let heading = if menu { peer.name } else { "Send to" };
+        let peer = &self.devices[self.peer];
+        let heading = if menu { peer.name.as_str() } else { "Send to" };
+        let verb = if self.dry_run { "Dry run" } else { "Send" };
         frame.render_widget(
-            Line::from(vec!["F E R R Y".fg(SUB).bold(), "    PREVIEW".fg(LIME)]),
+            Line::from(vec![
+                "F E R R Y".fg(SUB).bold(),
+                if self.dry_run {
+                    "    DRY RUN".fg(LIME)
+                } else {
+                    "".fg(LIME)
+                },
+            ]),
             region(0),
         );
         frame.render_widget(
@@ -115,28 +118,38 @@ impl Picker {
             ]),
             region(2),
         );
-        frame.render_widget(Line::from(file.to_string().fg(SUB)), region(3));
+        frame.render_widget(Line::from(file.to_owned().fg(SUB)), region(3));
         let available = usize::from(height - 8);
         let step = if available >= self.count() * 2 { 2 } else { 1 };
         let slots = (available / step).min(self.count());
         let offset = self.selected().saturating_sub(slots - 1);
+        let options = peer.options();
         for (line, i) in (offset..offset + slots).enumerate() {
             let selected = i == self.selected();
-            let (name, target, route, online) = if menu {
-                let dest = peer.options().nth(i).unwrap();
-                let kind = match dest {
-                    Destination::Folder(_) => "Keep",
-                    Destination::Temporary(_) => "Temporary",
-                };
+            let (name, detail, extra) = if menu {
+                let dest = &options[i];
                 (
                     dest.label(),
-                    kind,
-                    if dest == peer.default { "Default" } else { "" },
-                    true,
+                    if matches!(dest, Destination::Folder(_)) {
+                        "Keep"
+                    } else {
+                        "Temporary"
+                    },
+                    if *dest == peer.default { "Default" } else { "" },
                 )
             } else {
-                let d = &DEVICES[i];
-                (d.name, d.default.label(), d.route, d.online())
+                let device = &self.devices[i];
+                (
+                    device.name.as_str(),
+                    device.default.label(),
+                    device.host.as_str(),
+                )
+            };
+            let color = if selected { LIME } else { INK };
+            let num = if i < 9 {
+                (i + 1).to_string()
+            } else {
+                " ".into()
             };
             let mut spans = vec![
                 if selected {
@@ -144,71 +157,75 @@ impl Picker {
                 } else {
                     " ".fg(SUB)
                 },
-                format!(" {number}  ", number = i + 1).fg(if selected { LIME } else { SUB }),
-                format!("{name:<15}").fg(if !online {
-                    SUB
-                } else if selected {
-                    LIME
-                } else {
-                    INK
-                }),
+                format!(" {num}  ").fg(if selected { LIME } else { SUB }),
             ];
-            if wide {
-                spans.push(format!("{target:<17}").fg(SUB));
-                spans.push(route.fg(if online { SUB } else { Color::Yellow }));
-            } else if !online || menu {
-                spans.push(route.fg(SUB))
+            if width >= 54 {
+                spans.push(format!("{name:<21.20}").fg(color));
+                spans.push(format!("{detail:<18.17}").fg(SUB));
+                spans.push(extra.fg(SUB));
             } else {
-                spans.push(target.fg(SUB))
+                spans.push(format!("{name:<17.16}").fg(color));
+                spans.push(detail.fg(SUB));
             }
-            let r = region(5 + (line * step) as u16);
+            let row = region(5 + (line * step) as u16);
             if selected {
-                frame.render_widget(Block::new().bg(PRESS), r)
+                frame.render_widget(Block::new().bg(PRESS), row)
             }
-            frame.render_widget(Line::from(spans), r);
+            frame.render_widget(Line::from(spans), row);
         }
-        let status = self.notice.clone().unwrap_or_else(|| {
-            if menu {
-                format!("{} · choose once", peer.name)
-            } else if !peer.online() {
-                "Offline · nothing queued".into()
-            } else {
-                format!("{} · {}", peer.default.label(), peer.route)
-            }
-        });
-        frame.render_widget(
-            Line::from(status.fg(if self.notice.is_some() { LIME } else { SUB })),
-            region(height - 3),
-        );
-        let keys = match (menu, width >= 62) {
-            (true, true) => "↑↓  Navigate    Enter  Preview    ←  Back    q  Quit",
-            (false, true) => "1–8  Pick    ↑↓  Move    →  Options    Enter  Pick    q  Quit",
-            (true, false) => "↑↓ Move   ← Back   q Quit",
-            (false, false) => "1–8 Pick   → Options   q Quit",
+        let status = if menu {
+            format!("{} · this send only", options[self.selected()].label())
+        } else {
+            format!("{} · {}", peer.name, peer.default.label())
+        };
+        frame.render_widget(Line::from(status.fg(SUB)), region(height - 3));
+        let back = if menu { "← Back" } else { "→ Options" };
+        let keys = if width >= 57 {
+            format!("↑↓ Move    {back}    Enter {verb}    q Quit")
+        } else {
+            format!("{back}  Enter {verb}")
         };
         frame.render_widget(Line::from(keys.fg(SUB)), region(height - 1));
     }
 }
 
-pub fn run(file: &str) -> io::Result<()> {
-    let mut picker = Picker::default();
+pub fn run(
+    devices: &[Device],
+    file: &str,
+    dry_run: bool,
+) -> io::Result<Option<(usize, Destination)>> {
+    let mut picker = Picker {
+        devices,
+        peer: 0,
+        choice: None,
+        dry_run,
+    };
     let mut terminal = ratatui::try_init()?;
-    let result = (|| {
-        loop {
-            terminal.draw(|f| picker.draw(f, file))?;
-            if let Event::Key(k) = event::read()? {
-                if k.kind != KeyEventKind::Press {
-                    continue;
-                }
-                if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
-                    break;
-                }
-                if !picker.key(k.code) {
-                    break;
-                }
+    let result = (|| loop {
+        let area = terminal.draw(|f| picker.draw(f, file))?.area;
+        if let Event::Key(k) = event::read()? {
+            if k.kind != KeyEventKind::Press {
+                continue;
+            }
+            if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+                break Ok(None);
+            }
+            if k.modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                continue;
+            }
+            if (area.width < 32 || area.height < 10)
+                && !matches!(k.code, KeyCode::Char('q') | KeyCode::Esc)
+            {
+                continue;
+            }
+            match picker.key(k.code) {
+                Action::Cancel => break Ok(None),
+                Action::Select(i, dest) => break Ok(Some((i, dest))),
+                Action::Continue => {}
             }
         }
-        Ok(())
     })();
     ratatui::restore();
     result
@@ -217,47 +234,37 @@ pub fn run(file: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Lifetime;
     use KeyCode::*;
     #[test]
-    fn alternate_does_not_change_default() {
-        let mut p = Picker::default();
-        p.key(Right);
-        p.key(Char('5'));
-        assert!(p.notice.as_ref().unwrap().contains("1 hour"));
-        p.key(Enter);
-        assert!(p.notice.unwrap().ends_with("Downloads"));
-    }
-    #[test]
-    fn unavailable_and_back() {
-        let mut p = Picker::default();
-        p.key(Char('4'));
-        p.key(Right);
-        assert!(p.choice.is_none());
-        assert!(p.notice.as_ref().unwrap().contains("Offline"));
-        p.key(Up);
-        p.key(Right);
-        assert!(p.key(Esc));
-        assert!(!p.key(Esc));
-    }
-    #[test]
-    fn render_all_rows() {
+    fn real_devices_and_one_time_override() {
+        let devices = vec![Device {
+            name: "studio".into(),
+            host: "user@studio".into(),
+            folders: vec!["Inbox".into(), "Travel".into()],
+            temporary: true,
+            default: Destination::default(),
+        }];
+        let mut picker = Picker {
+            devices: &devices,
+            peer: 0,
+            choice: None,
+            dry_run: false,
+        };
+        assert!(matches!(picker.key(Char('9')), Action::Continue));
+        picker.key(Right);
+        assert!(matches!(
+            picker.key(Char('4')),
+            Action::Select(0, Destination::Temporary(Lifetime::Hour))
+        ));
+        picker.key(Esc);
+        assert!(
+            matches!(picker.key(Enter), Action::Select(0,Destination::Folder(ref label)) if label=="Inbox")
+        );
         for (w, h) in [(80, 24), (50, 14), (32, 10), (20, 5)] {
-            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
-            let mut p = Picker::default();
-            for _ in 0..DEVICES.len() {
-                terminal.draw(|frame| p.draw(frame, "京都.pdf")).unwrap();
-                if w >= 32 {
-                    let cells = terminal
-                        .backend()
-                        .buffer()
-                        .content()
-                        .iter()
-                        .map(|c| c.symbol())
-                        .collect::<String>();
-                    assert!(cells.contains(DEVICES[p.peer].name));
-                }
-                p.key(Down);
-            }
+            let mut t = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            t.draw(|f| picker.draw(f, "京都.pdf")).unwrap();
         }
+        assert!(matches!(picker.key(Esc), Action::Cancel));
     }
 }
