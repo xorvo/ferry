@@ -1,0 +1,95 @@
+name: Ferry
+options:
+  bundleIdPrefix: com.xorvo
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: TN758DKS8C
+    CODE_SIGN_STYLE: Automatic
+    API_TOKEN: ""
+targets:
+  Ferry:
+    type: application
+    platform: iOS
+    sources:
+      - path: Core
+      - path: App
+    dependencies:
+      - target: FerryShare
+        embed: true
+    entitlements:
+      path: App/Ferry.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.xorvo.ferry
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.xorvo.ferry
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Ferry
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UIRequiresFullScreen: YES
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: App/Info.plist
+      properties:
+        NSLocalNetworkUsageDescription: "Ferry discovers and transfers files directly with your Mac, Linux, and iOS devices on the local network."
+        NSBonjourServices:
+          - "_ferry._tcp"
+        NSCameraUsageDescription: "Scan the QR code from 'ferry init' or 'ferry invite' to join your personal Ferry fleet."
+        NSPhotoLibraryAddUsageDescription: "Save received photos and videos to your Photo Library when you choose Save to Photos."
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.xorvo.ferry
+            CFBundleURLSchemes:
+              - ferry
+  FerryShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Core
+      - path: ShareExtension
+    entitlements:
+      path: ShareExtension/FerryShare.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.xorvo.ferry
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.xorvo.ferry.share
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: "Send with Ferry"
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        APPLICATION_EXTENSION_API_ONLY: YES
+    info:
+      path: ShareExtension/Info.plist
+      properties:
+        NSLocalNetworkUsageDescription: "Ferry discovers and sends shared files directly to your Mac, Linux, and iOS devices."
+        NSBonjourServices:
+          - "_ferry._tcp"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).ShareViewController"
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsFileWithMaxCount: 50
+              NSExtensionActivationSupportsImageWithMaxCount: 50
+              NSExtensionActivationSupportsMovieWithMaxCount: 20
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsWebURLWithMaxCount: 5
+schemes:
+  Ferry:
+    build:
+      targets:
+        Ferry: all
+        FerryShare: all

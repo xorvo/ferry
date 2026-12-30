@@ -1,0 +1,445 @@
+import Foundation
+
+public enum FerryConstants {
+    public static let protocolVersion: UInt8 = 2
+    public static let defaultPort: UInt16 = 7337
+    public static let appGroupID = "group.com.xorvo.ferry"
+    public static let bonjourType = "_ferry._tcp"
+    public static let maxTextBytes = 1024 * 1024
+}
+
+public enum FerryPolicy: String, Codable, CaseIterable, Identifiable {
+    case fleetOnly = "fleet_only"
+    case open = "open"
+    case ask = "ask"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .fleetOnly: return "Fleet Only"
+        case .open: return "Open (LAN/Tailscale)"
+        case .ask: return "Ask (Coming Soon)"
+        }
+    }
+}
+
+public enum FerryLifetime: String, Codable, CaseIterable, Identifiable {
+    case quarter = "15m"
+    case hour = "1h"
+    case day = "24h"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .quarter: return "For 15 minutes"
+        case .hour: return "For 1 hour"
+        case .day: return "For 24 hours"
+        }
+    }
+
+    public var seconds: UInt64 {
+        switch self {
+        case .quarter: return 900
+        case .hour: return 3600
+        case .day: return 86400
+        }
+    }
+}
+
+public enum FerryDestination: Equatable, Hashable, Codable {
+    case folder(String)
+    case temporary(FerryLifetime)
+
+    public static let inbox = FerryDestination.folder("Inbox")
+
+    public var label: String {
+        switch self {
+        case .folder(let name): return name
+        case .temporary(let lt): return lt.label
+        }
+    }
+
+    public var isTemporary: Bool {
+        if case .temporary = self { return true }
+        return false
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case folder
+        case temporary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let f = try c.decodeIfPresent(String.self, forKey: .folder) {
+            self = .folder(f)
+        } else if let t = try c.decodeIfPresent(FerryLifetime.self, forKey: .temporary) {
+            self = .temporary(t)
+        } else {
+            self = .inbox
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .folder(let name):
+            try c.encode(name, forKey: .folder)
+        case .temporary(let lt):
+            try c.encode(lt, forKey: .temporary)
+        }
+    }
+}
+
+public struct InfoResponse: Codable {
+    public let version: UInt8
+    public let deviceID: String
+    public let name: String
+    public let platform: String
+    public let certFP: String
+    public let fleetID: String?
+    public let folders: [String]
+    public let temporary: Bool
+    public let policy: FerryPolicy
+    public let inviting: Bool?
+    public let serverProof: String?
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case deviceID = "device_id"
+        case name
+        case platform
+        case certFP = "cert_fp"
+        case fleetID = "fleet_id"
+        case folders
+        case temporary
+        case policy
+        case inviting
+        case serverProof = "server_proof"
+    }
+}
+
+public enum OfferKind: String, Codable {
+    case files
+    case folder
+    case text
+}
+
+public struct OfferItem: Codable {
+    public let path: String
+    public let size: UInt64
+
+    public init(path: String, size: UInt64) {
+        self.path = path
+        self.size = size
+    }
+}
+
+public struct OfferRequest: Codable {
+    public let senderName: String
+    public let destination: FerryDestination
+    public let kind: OfferKind
+    public let rootName: String?
+    public let emptyDirs: [String]
+    public let items: [OfferItem]
+    public let text: String?
+    public let save: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case senderName = "sender_name"
+        case destination
+        case kind
+        case rootName = "root_name"
+        case emptyDirs = "empty_dirs"
+        case items
+        case text
+        case save
+    }
+
+    public init(
+        senderName: String,
+        destination: FerryDestination,
+        kind: OfferKind,
+        rootName: String? = nil,
+        emptyDirs: [String] = [],
+        items: [OfferItem] = [],
+        text: String? = nil,
+        save: Bool = false
+    ) {
+        self.senderName = senderName
+        self.destination = destination
+        self.kind = kind
+        self.rootName = rootName
+        self.emptyDirs = emptyDirs
+        self.items = items
+        self.text = text
+        self.save = save
+    }
+}
+
+public struct OfferResponse: Codable {
+    public let status: String
+    public let transferID: String?
+    public let uploadToken: String?
+    public let clipboard: Bool?
+    public let savedAs: String?
+    public let pollAfterMs: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case transferID = "transfer_id"
+        case uploadToken = "upload_token"
+        case clipboard
+        case savedAs = "saved_as"
+        case pollAfterMs = "poll_after_ms"
+    }
+}
+
+public struct ItemUploadResponse: Codable {
+    public let index: Int
+    public let size: UInt64
+    public let sha256: String
+}
+
+public struct CommitItem: Codable {
+    public let index: Int
+    public let sha256: String
+
+    public init(index: Int, sha256: String) {
+        self.index = index
+        self.sha256 = sha256
+    }
+}
+
+public struct CommitRequest: Codable {
+    public let items: [CommitItem]
+}
+
+public struct SavedItem: Codable {
+    public let requested: String
+    public let savedAs: String
+    public let size: UInt64
+    public let sha256: String
+    public let expires: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case requested
+        case savedAs = "saved_as"
+        case size
+        case sha256
+        case expires
+    }
+}
+
+public struct CommitResponse: Codable {
+    public let status: String
+    public let saved: [SavedItem]
+}
+
+public struct JoinStartRequest: Codable {
+    public let deviceID: String
+    public let name: String
+    public let clientEphemeralPub: String
+
+    enum CodingKeys: String, CodingKey {
+        case deviceID = "device_id"
+        case name
+        case clientEphemeralPub = "client_ephemeral_pub"
+    }
+}
+
+public struct JoinStartResponse: Codable {
+    public let sessionID: String
+    public let serverEphemeralPub: String
+    public let salt: String
+
+    enum CodingKeys: String, CodingKey {
+        case sessionID = "session_id"
+        case serverEphemeralPub = "server_ephemeral_pub"
+        case salt
+    }
+}
+
+public struct JoinFinishRequest: Codable {
+    public let sessionID: String
+    public let clientMac: String
+
+    enum CodingKeys: String, CodingKey {
+        case sessionID = "session_id"
+        case clientMac = "client_mac"
+    }
+}
+
+public struct JoinFinishResponse: Codable {
+    public let nonce: String
+    public let ciphertext: String
+    public let serverMac: String
+    public let fleetID: String
+
+    enum CodingKeys: String, CodingKey {
+        case nonce
+        case ciphertext
+        case serverMac = "server_mac"
+        case fleetID = "fleet_id"
+    }
+}
+
+public struct ErrorResponse: Codable {
+    public let error: String
+}
+
+public enum ReachVia: Int, Codable, Comparable {
+    case lan = 0
+    case tailscale = 1
+    case cached = 2
+
+    public static func < (lhs: ReachVia, rhs: ReachVia) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    public var label: String {
+        switch self {
+        case .lan: return "LAN"
+        case .tailscale: return "Tailscale"
+        case .cached: return "Saved"
+        }
+    }
+}
+
+public struct FerryPeer: Identifiable, Equatable {
+    public let deviceID: String
+    public let name: String
+    public let platform: String
+    public let host: String
+    public let port: UInt16
+    public let via: ReachVia
+    public let fleetVerified: Bool
+    public let inviting: Bool
+    public let online: Bool
+    public let folders: [String]
+    public let temporary: Bool
+
+    public var id: String { deviceID }
+
+    public var options: [FerryDestination] {
+        var list = folders.map { FerryDestination.folder($0) }
+        if temporary {
+            list.append(contentsOf: FerryLifetime.allCases.map { FerryDestination.temporary($0) })
+        }
+        return list
+    }
+
+    public var platformIcon: String {
+        switch platform.lowercased() {
+        case "macos": return "desktopcomputer"
+        case "linux": return "server.rack"
+        case "ios": return "iphone"
+        default: return "laptopcomputer"
+        }
+    }
+}
+
+public struct CachedPeer: Codable, Equatable, Identifiable {
+    public let deviceID: String
+    public var name: String
+    public var platform: String
+    public var endpoints: [String] // "host:port"
+    public var lastSeen: UInt64
+    public var folders: [String]
+    public var temporary: Bool
+
+    public var id: String { deviceID }
+}
+
+public struct TransferProgress: Equatable {
+    public let currentFile: String
+    public let bytesSent: Int64
+    public let totalBytes: Int64
+    public let itemIndex: Int
+    public let totalItems: Int
+
+    public var fraction: Double {
+        guard totalBytes > 0 else { return 1.0 }
+        return min(1.0, max(0.0, Double(bytesSent) / Double(totalBytes)))
+    }
+}
+
+public struct ReceivedRecord: Identifiable, Codable, Equatable {
+    public let id: String
+    public let timestamp: Date
+    public let senderName: String
+    public let kind: String // "file" | "folder" | "text"
+    public let title: String
+    public let relativePath: String? // relative to Ferry Documents dir
+    public let textContent: String?
+    public let size: UInt64
+    public let isTemporary: Bool
+    public let expiresAt: UInt64?
+}
+
+public enum FerryValidation {
+    public static func isValidFilename(_ name: String) -> Bool {
+        guard !name.isEmpty, name.utf8.count <= 255, !name.hasPrefix(".") else { return false }
+        if name.contains("/") || name.contains("\\") { return false }
+        for scalar in name.unicodeScalars {
+            if CharacterSet.controlCharacters.contains(scalar) { return false }
+            let v = scalar.value
+            if (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v) { return false }
+        }
+        return true
+    }
+
+    public static func isValidRelPath(_ rel: String) -> Bool {
+        guard !rel.isEmpty, !rel.hasPrefix("/"), !rel.hasSuffix("/"), !rel.contains("\\") else {
+            return false
+        }
+        let segs = rel.split(separator: "/", omittingEmptySubsequences: false)
+        guard segs.count <= 64 else { return false }
+        for seg in segs {
+            let s = String(seg)
+            guard !s.isEmpty, s.utf8.count <= 255, s != ".", s != ".." else { return false }
+            for scalar in s.unicodeScalars {
+                if CharacterSet.controlCharacters.contains(scalar) { return false }
+                let v = scalar.value
+                if (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v) { return false }
+            }
+        }
+        return true
+    }
+
+    public static func dedupName(_ name: String, attempt: Int) -> String {
+        guard attempt > 0 else { return name }
+        let suffix = " (\(attempt + 1))"
+        if let dot = name.lastIndex(of: "."), dot != name.startIndex {
+            let stem = name[..<dot]
+            let ext = name[name.index(after: dot)...]
+            return "\(stem)\(suffix).\(ext)"
+        }
+        return "\(name)\(suffix)"
+    }
+
+    public static func isTailscaleIP(_ host: String) -> Bool {
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        return parts[0] == 100 && (64...127).contains(parts[1])
+    }
+
+    public static func isPrivateLANIP(_ host: String) -> Bool {
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        if parts[0] == 10 { return true }
+        if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
+        if parts[0] == 192 && parts[1] == 168 { return true }
+        return false
+    }
+
+    public static func humanBytes(_ n: UInt64) -> String {
+        let f = Double(n)
+        if f >= 1_073_741_824 { return String(format: "%.2f GiB", f / 1_073_741_824) }
+        if f >= 1_048_576 { return String(format: "%.1f MiB", f / 1_048_576) }
+        if f >= 1024 { return String(format: "%.1f KiB", f / 1024) }
+        return "\(n) B"
+    }
+}

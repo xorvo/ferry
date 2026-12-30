@@ -1,0 +1,51 @@
+import SwiftUI
+
+@main
+struct FerryApp: App {
+    @StateObject private var store = FerryStore.shared
+    @StateObject private var discovery = FerryDiscovery(store: FerryStore.shared)
+    @StateObject private var server = FerryServer(store: FerryStore.shared)
+    @Environment(\.scenePhase) private var scenePhase
+
+    @State private var incomingJoinBanner: String?
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView(
+                store: store,
+                discovery: discovery,
+                server: server,
+                incomingJoinBanner: $incomingJoinBanner
+            )
+            .preferredColorScheme(.dark)
+            .tint(Color(red: 0.76, green: 0.99, blue: 0.30)) // Ferry Lime #C1FC4C
+            .task {
+                store.reload()
+                server.start()
+                discovery.start()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                switch phase {
+                case .active:
+                    store.reload()
+                    server.start()
+                    discovery.start()
+                case .background:
+                    server.stop()
+                    discovery.stop()
+                default:
+                    break
+                }
+            }
+            .onOpenURL { url in
+                guard url.scheme?.lowercased() == "ferry" else { return }
+                if let key = try? FleetKey.fromToken(url.absoluteString) {
+                    store.setFleetKey(key)
+                    server.refreshBonjour()
+                    discovery.refresh()
+                    incomingJoinBanner = "Joined fleet \(key.fleetID.prefix(12))"
+                }
+            }
+        }
+    }
+}

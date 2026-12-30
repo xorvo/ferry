@@ -1,0 +1,1103 @@
+import CryptoKit
+import Foundation
+import Network
+import UIKit
+
+/// Foreground HTTPS/TLS 1.3 receiver implementing Ferry v0.2 over NWListener + Bonjour.
+@MainActor
+public final class FerryServer: ObservableObject {
+    @Published public private(set) var isRunning = false
+    @Published public private(set) var port: UInt16 = FerryConstants.defaultPort
+    @Published public private(set) var certFP: String = ""
+    @Published public private(set) var localIPs: [String] = []
+    @Published public private(set) var activeInvitePin: String?
+    @Published public private(set) var inviteExpiresAt: Date?
+    @Published public private(set) var statusMessage: String = "Stopped"
+    @Published public private(set) var lastError: String?
+
+    private let store: FerryStore
+    private var listener: NWListener?
+    private let queue = DispatchQueue(label: "com.xorvo.ferry.server", qos: .userInitiated)
+    private let engine = ServerEngine()
+    private var sweepTimer: Timer?
+
+    public init(store: FerryStore = .shared) {
+        self.store = store
+    }
+
+    public func start() {
+        guard listener == nil else { return }
+        lastError = nil
+        store.sweepExpiredTemporary()
+
+        do {
+            let tlsID = try X509IdentityManager.loadOrCreate(deviceID: store.deviceID)
+            self.certFP = tlsID.certFP
+            engine.configure(store: store, certFP: tlsID.certFP)
+
+            let tlsOptions = NWProtocolTLS.Options()
+            if let secID = sec_identity_create(tlsID.identity) {
+                sec_protocol_options_set_local_identity(tlsOptions.securityProtocolOptions, secID)
+            }
+            sec_protocol_options_set_min_tls_protocol_version(tlsOptions.securityProtocolOptions, .TLSv12)
+
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
+            params.allowLocalEndpointReuse = true
+            params.includePeerToPeer = true
+
+            let listenPort = NWEndpoint.Port(rawValue: store.port) ?? NWEndpoint.Port(rawValue: 7337)!
+            let listener = try NWListener(using: params, on: listenPort)
+
+            listener.service = makeBonjourService(inviting: false)
+            listener.stateUpdateHandler = { [weak self] state in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    switch state {
+                    case .ready:
+                        self.isRunning = true
+                        self.port = listener.port?.rawValue ?? self.store.port
+                        self.localIPs = Self.enumerateLocalIPv4()
+                        self.statusMessage = "Listening on port \(self.port)"
+                        self.lastError = nil
+                        UIApplication.shared.isIdleTimerDisabled = true
+                    case .failed(let err):
+                        self.isRunning = false
+                        self.lastError = err.localizedDescription
+                        self.statusMessage = "Failed"
+                        self.stop()
+                    case .cancelled:
+                        self.isRunning = false
+                        self.statusMessage = "Stopped"
+                        UIApplication.shared.isIdleTimerDisabled = false
+                    default:
+                        break
+                    }
+                }
+            }
+            let engine = self.engine
+            let q = self.queue
+            listener.newConnectionHandler = { conn in
+                engine.handleConnection(conn, queue: q)
+            }
+            listener.start(queue: queue)
+            self.listener = listener
+
+            sweepTimer?.invalidate()
+            sweepTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.store.sweepExpiredTemporary()
+                    self?.refreshInviteExpiry()
+                }
+            }
+        } catch {
+            self.lastError = error.localizedDescription
+            self.statusMessage = "Failed to start"
+        }
+    }
+
+    public func stop() {
+        sweepTimer?.invalidate()
+        sweepTimer = nil
+        listener?.cancel()
+        listener = nil
+        isRunning = false
+        statusMessage = "Stopped"
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
+
+    public func refreshBonjour() {
+        listener?.service = makeBonjourService(inviting: activeInvitePin != nil)
+    }
+
+    public func openInvite(minutes: Int = 5) {
+        guard store.fleetKey != nil else { return }
+        let ttl = TimeInterval(max(1, min(30, minutes)) * 60)
+        let pin = engine.openInvite(ttl: ttl)
+        activeInvitePin = pin
+        inviteExpiresAt = Date().addingTimeInterval(ttl)
+        refreshBonjour()
+    }
+
+    public func closeInvite() {
+        engine.closeInvite()
+        activeInvitePin = nil
+        inviteExpiresAt = nil
+        refreshBonjour()
+    }
+
+    private func refreshInviteExpiry() {
+        if let exp = inviteExpiresAt, exp <= Date() {
+            closeInvite()
+        }
+    }
+
+    private func makeBonjourService(inviting: Bool) -> NWListener.Service {
+        let safe = String(store.deviceName.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }.prefix(20))
+        let shortID = String(store.deviceID.prefix(6))
+        let instance = safe.isEmpty ? "ferry-\(shortID)" : "\(safe)-\(shortID)"
+        var txt = NWTXTRecord()
+        txt["v"] = "2"
+        txt["id"] = store.deviceID
+        txt["name"] = store.deviceName
+        txt["platform"] = "ios"
+        if let fk = store.fleetKey {
+            txt["fleet"] = fk.fleetIDPrefix
+        }
+        if inviting {
+            txt["inv"] = "1"
+        }
+        return NWListener.Service(name: instance, type: FerryConstants.bonjourType, txtRecord: txt)
+    }
+
+    public static func enumerateLocalIPv4() -> [String] {
+        var addrs: [String] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
+        defer { freeifaddrs(ifaddr) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            let flags = Int32(cur.pointee.ifa_flags)
+            if (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0,
+               let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: host)
+                    if !ip.hasPrefix("169.254.") && !addrs.contains(ip) {
+                        addrs.append(ip)
+                    }
+                }
+            }
+            ptr = cur.pointee.ifa_next
+        }
+        return addrs.sorted { a, b in
+            let aLAN = FerryValidation.isPrivateLANIP(a)
+            let bLAN = FerryValidation.isPrivateLANIP(b)
+            if aLAN != bLAN { return aLAN }
+            return a < b
+        }
+    }
+}
+
+// MARK: - Thread-safe HTTP/1.1 Server Engine
+
+private final class ServerEngine {
+    private let lock = NSLock()
+    private weak var store: FerryStore?
+    private var certFP: String = ""
+
+    private struct StagedSlot {
+        let requested: String
+        let expectedSize: UInt64
+        var stagedURL: URL?
+        var sha256: String?
+    }
+
+    private struct ActiveTransfer {
+        let uploadToken: String
+        let senderName: String
+        let destination: FerryDestination
+        let kind: OfferKind
+        let rootName: String?
+        let destDir: URL
+        let stagingDir: URL?
+        var slots: [StagedSlot]
+        let created: Date
+    }
+
+    private struct JoinSession {
+        let shared: Data
+        let salt: Data
+        let created: Date
+    }
+
+    private struct ActiveInvite {
+        let pin: String
+        let expiresAt: Date
+        var failures: Int = 0
+        var sessions: [String: JoinSession] = [:]
+    }
+
+    private var transfers: [String: ActiveTransfer] = [:]
+    private var invite: ActiveInvite?
+
+    func configure(store: FerryStore, certFP: String) {
+        lock.lock()
+        self.store = store
+        self.certFP = certFP
+        lock.unlock()
+    }
+
+    func openInvite(ttl: TimeInterval) -> String {
+        let pin = FerryCrypto.randomPin()
+        lock.lock()
+        invite = ActiveInvite(pin: pin, expiresAt: Date().addingTimeInterval(ttl))
+        lock.unlock()
+        return pin
+    }
+
+    func closeInvite() {
+        lock.lock()
+        invite = nil
+        lock.unlock()
+    }
+
+    func isInviting() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let inv = invite else { return false }
+        if inv.expiresAt <= Date() || inv.failures >= 5 {
+            invite = nil
+            return false
+        }
+        return true
+    }
+
+    func handleConnection(_ conn: NWConnection, queue: DispatchQueue) {
+        conn.start(queue: queue)
+        let reader = ConnectionReader(conn: conn, engine: self)
+        reader.start()
+    }
+
+    // MARK: Request Dispatch
+
+    struct HTTPResponse: Error {
+        let status: Int
+        let reason: String
+        let body: Data
+
+        static func json<T: Encodable>(_ status: Int, _ val: T) -> HTTPResponse {
+            let data = (try? JSONEncoder().encode(val)) ?? Data("{}".utf8)
+            return HTTPResponse(status: status, reason: reasonText(status), body: data)
+        }
+
+        static func error(_ status: Int, _ message: String) -> HTTPResponse {
+            json(status, ErrorResponse(error: message))
+        }
+
+        private static func reasonText(_ code: Int) -> String {
+            switch code {
+            case 200: return "OK"
+            case 400: return "Bad Request"
+            case 401: return "Unauthorized"
+            case 403: return "Forbidden"
+            case 404: return "Not Found"
+            case 409: return "Conflict"
+            case 413: return "Payload Too Large"
+            default: return "Error"
+            }
+        }
+
+        func serialize(keepAlive: Bool) -> Data {
+            let connHeader = keepAlive ? "keep-alive" : "close"
+            let head = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: \(connHeader)\r\n\r\n"
+            var out = Data(head.utf8)
+            out.append(body)
+            return out
+        }
+    }
+
+    enum AuthResult {
+        case fleet
+        case unauthenticated
+        case rejected(HTTPResponse)
+    }
+
+    func checkAuth(method: String, path: String, headers: [String: String]) -> AuthResult {
+        guard let store else { return .rejected(.error(500, "Store unavailable")) }
+        let st = store.state
+        let devID = headers["x-ferry-device-id"] ?? ""
+        if !devID.isEmpty && st.blockedDevices.contains(devID) {
+            return .rejected(.error(403, "Device is blocked"))
+        }
+        guard let fkHex = st.fleetKeyHex, let fk = try? FleetKey.fromHex(fkHex),
+              let authHex = headers["x-ferry-auth"],
+              let tsStr = headers["x-ferry-timestamp"], let ts = UInt64(tsStr),
+              let nonce = headers["x-ferry-nonce"] else {
+            return .unauthenticated
+        }
+        let now = UInt64(Date().timeIntervalSince1970)
+        if abs(Int64(now) - Int64(ts)) > 300 {
+            return .rejected(.error(401, "Clock skew too large"))
+        }
+        lock.lock()
+        let fp = certFP
+        lock.unlock()
+        if fk.verifyClientAuth(
+            serverCertFP: fp,
+            method: method,
+            path: path,
+            deviceID: devID,
+            timestamp: ts,
+            nonce: nonce,
+            authHex: authHex
+        ) {
+            return .fleet
+        }
+        return .unauthenticated
+    }
+
+    func enforcePolicy(_ auth: AuthResult) -> HTTPResponse? {
+        guard let store else { return .error(500, "Store unavailable") }
+        switch auth {
+        case .rejected(let resp): return resp
+        case .fleet: return nil
+        case .unauthenticated:
+            switch store.state.policy {
+            case .open: return nil
+            case .fleetOnly: return .error(403, "Receiver accepts fleet devices only")
+            case .ask: return .error(403, "Interactive approval not enabled")
+            }
+        }
+    }
+
+    func handleSimpleRequest(method: String, target: String, headers: [String: String], body: Data) -> HTTPResponse {
+        let parts = target.split(separator: "?", maxSplits: 1)
+        let path = String(parts[0])
+        let query = parts.count > 1 ? String(parts[1]) : nil
+
+        if method == "GET" && path == "/v2/info" {
+            return handleInfo(query: query)
+        }
+        if method == "POST" && path == "/v2/join/start" {
+            guard let req = try? JSONDecoder().decode(JoinStartRequest.self, from: body) else {
+                return .error(400, "Invalid JSON")
+            }
+            return handleJoinStart(req)
+        }
+        if method == "POST" && path == "/v2/join/finish" {
+            guard let req = try? JSONDecoder().decode(JoinFinishRequest.self, from: body) else {
+                return .error(400, "Invalid JSON")
+            }
+            return handleJoinFinish(req)
+        }
+
+        let auth = checkAuth(method: method, path: path, headers: headers)
+        if let err = enforcePolicy(auth) { return err }
+
+        if method == "POST" && path == "/v2/offers" {
+            guard let offer = try? JSONDecoder().decode(OfferRequest.self, from: body) else {
+                return .error(400, "Invalid offer JSON")
+            }
+            return handleOffer(offer)
+        }
+
+        if path.hasPrefix("/v2/transfers/") {
+            let rest = path.dropFirst("/v2/transfers/".count).split(separator: "/").map(String.init)
+            if method == "POST" && rest.count == 2 && rest[1] == "commit" {
+                guard let req = try? JSONDecoder().decode(CommitRequest.self, from: body) else {
+                    return .error(400, "Invalid commit JSON")
+                }
+                return handleCommit(transferID: rest[0], headers: headers, req: req)
+            }
+            if method == "DELETE" && rest.count == 1 {
+                return handleCancel(transferID: rest[0], headers: headers)
+            }
+        }
+        return .error(404, "Unknown Ferry endpoint")
+    }
+
+    struct UploadPrep {
+        let transferID: String
+        let index: Int
+        let expectedSize: UInt64
+        let stagingURL: URL
+    }
+
+    func prepareItemUpload(path: String, headers: [String: String]) -> Result<UploadPrep, HTTPResponse> {
+        let auth = checkAuth(method: "PUT", path: path, headers: headers)
+        if let err = enforcePolicy(auth) { return .failure(err) }
+
+        let rest = path.dropFirst("/v2/transfers/".count).split(separator: "/").map(String.init)
+        guard rest.count == 3, rest[1] == "items", let idx = Int(rest[2]) else {
+            return .failure(.error(400, "Invalid upload path"))
+        }
+        let transferID = rest[0]
+        let token = headers["x-ferry-upload-token"] ?? ""
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard let transfer = transfers[transferID] else {
+            return .failure(.error(404, "Unknown or expired transfer"))
+        }
+        guard FerryCrypto.constantTimeEqualHex(transfer.uploadToken, token) else {
+            return .failure(.error(403, "Invalid upload token"))
+        }
+        guard idx >= 0 && idx < transfer.slots.count else {
+            return .failure(.error(400, "Item index out of range"))
+        }
+        if transfer.slots[idx].stagedURL != nil {
+            return .failure(.error(409, "Item already uploaded"))
+        }
+        let slot = transfer.slots[idx]
+        let stagingURL: URL
+        if transfer.kind == .folder, let dir = transfer.stagingDir {
+            stagingURL = dir.appendingPathComponent(slot.requested)
+            try? FileManager.default.createDirectory(
+                at: stagingURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+        } else {
+            stagingURL = transfer.destDir.appendingPathComponent(".ferry-\(transferID)-\(idx)")
+        }
+        return .success(UploadPrep(
+            transferID: transferID,
+            index: idx,
+            expectedSize: slot.expectedSize,
+            stagingURL: stagingURL
+        ))
+    }
+
+    func finishItemUpload(prep: UploadPrep, sha256: String) -> HTTPResponse {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var transfer = transfers[prep.transferID] else {
+            try? FileManager.default.removeItem(at: prep.stagingURL)
+            return .error(404, "Transfer cancelled")
+        }
+        transfer.slots[prep.index].stagedURL = prep.stagingURL
+        transfer.slots[prep.index].sha256 = sha256
+        transfers[prep.transferID] = transfer
+        return .json(200, ItemUploadResponse(index: prep.index, size: prep.expectedSize, sha256: sha256))
+    }
+
+    private func handleInfo(query: String?) -> HTTPResponse {
+        guard let store else { return .error(500, "Store unavailable") }
+        let st = store.state
+        let nonce: String? = query?.split(separator: "&").compactMap { pair -> String? in
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            return (kv.count == 2 && kv[0] == "nonce") ? String(kv[1]) : nil
+        }.first
+
+        lock.lock()
+        let fp = certFP
+        lock.unlock()
+
+        let fk = st.fleetKeyHex.flatMap { try? FleetKey.fromHex($0) }
+        let proof: String?
+        if let fk, let nonce, !nonce.isEmpty, nonce.count <= 128 {
+            proof = fk.serverProof(serverCertFP: fp, deviceID: st.deviceID, nonce: nonce)
+        } else {
+            proof = nil
+        }
+
+        let info = InfoResponse(
+            version: FerryConstants.protocolVersion,
+            deviceID: st.deviceID,
+            name: st.deviceName,
+            platform: "ios",
+            certFP: fp,
+            fleetID: fk?.fleetID,
+            folders: ["Inbox"],
+            temporary: true,
+            policy: st.policy,
+            inviting: isInviting(),
+            serverProof: proof
+        )
+        return .json(200, info)
+    }
+
+    private func handleOffer(_ offer: OfferRequest) -> HTTPResponse {
+        guard let store else { return .error(500, "Store unavailable") }
+        let destDir: URL
+        let isTemp: Bool
+        switch offer.destination {
+        case .folder(let name):
+            guard name == "Inbox" else {
+                return .error(400, "Folder '\(name)' is not available on iOS")
+            }
+            destDir = FerryStore.inboxDirectory
+            isTemp = false
+        case .temporary:
+            destDir = FerryStore.temporaryDirectory
+            isTemp = true
+        }
+
+        switch offer.kind {
+        case .text:
+            guard let text = offer.text, text.utf8.count <= FerryConstants.maxTextBytes else {
+                return .error(400, "Invalid or oversized text payload")
+            }
+            DispatchQueue.main.async {
+                UIPasteboard.general.string = text
+            }
+            var savedAs: String?
+            var relPath: String?
+            var expiresAt: UInt64?
+            if case .temporary(let lt) = offer.destination {
+                expiresAt = UInt64(Date().timeIntervalSince1970) + lt.seconds
+            }
+            if offer.save {
+                let fmt = DateFormatter()
+                fmt.dateFormat = "yyyyMMdd-HHmmss"
+                let baseName = "Note-\(fmt.string(from: Date())).txt"
+                if let finalURL = try? writeDedupFile(data: Data(text.utf8), in: destDir, requested: baseName) {
+                    savedAs = finalURL.lastPathComponent
+                    relPath = "\(isTemp ? "Temporary" : "Inbox")/\(finalURL.lastPathComponent)"
+                }
+            }
+            store.addReceived(ReceivedRecord(
+                id: FerryCrypto.randomHex(8),
+                timestamp: Date(),
+                senderName: offer.senderName,
+                kind: "text",
+                title: String(text.split(separator: "\n").first ?? Substring(text.prefix(60))),
+                relativePath: relPath,
+                textContent: text,
+                size: UInt64(text.utf8.count),
+                isTemporary: isTemp,
+                expiresAt: expiresAt
+            ))
+            return .json(200, OfferResponse(
+                status: "completed",
+                transferID: nil,
+                uploadToken: nil,
+                clipboard: true,
+                savedAs: savedAs,
+                pollAfterMs: nil
+            ))
+
+        case .files:
+            guard !offer.items.isEmpty, offer.items.count <= 10_000 else {
+                return .error(400, "Invalid item count")
+            }
+            var slots: [StagedSlot] = []
+            for item in offer.items {
+                guard FerryValidation.isValidFilename(item.path) else {
+                    return .error(400, "Invalid filename: \(item.path)")
+                }
+                slots.append(StagedSlot(requested: item.path, expectedSize: item.size, stagedURL: nil, sha256: nil))
+            }
+            let tid = FerryCrypto.randomHex(16)
+            let tok = FerryCrypto.randomHex(16)
+            lock.lock()
+            transfers[tid] = ActiveTransfer(
+                uploadToken: tok,
+                senderName: offer.senderName,
+                destination: offer.destination,
+                kind: .files,
+                rootName: nil,
+                destDir: destDir,
+                stagingDir: nil,
+                slots: slots,
+                created: Date()
+            )
+            lock.unlock()
+            return .json(200, OfferResponse(
+                status: "accepted",
+                transferID: tid,
+                uploadToken: tok,
+                clipboard: nil,
+                savedAs: nil,
+                pollAfterMs: nil
+            ))
+
+        case .folder:
+            guard let rootName = offer.rootName, FerryValidation.isValidFilename(rootName) else {
+                return .error(400, "Invalid folder root_name")
+            }
+            let tid = FerryCrypto.randomHex(16)
+            let tok = FerryCrypto.randomHex(16)
+            let stagingDir = destDir.appendingPathComponent(".ferry-dir-\(tid)", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                for empty in offer.emptyDirs {
+                    guard FerryValidation.isValidRelPath(empty) else {
+                        try? FileManager.default.removeItem(at: stagingDir)
+                        return .error(400, "Invalid directory path: \(empty)")
+                    }
+                    try FileManager.default.createDirectory(
+                        at: stagingDir.appendingPathComponent(empty, isDirectory: true),
+                        withIntermediateDirectories: true
+                    )
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: stagingDir)
+                return .error(500, "Could not prepare folder staging")
+            }
+            var slots: [StagedSlot] = []
+            for item in offer.items {
+                guard FerryValidation.isValidRelPath(item.path) else {
+                    try? FileManager.default.removeItem(at: stagingDir)
+                    return .error(400, "Invalid relative path: \(item.path)")
+                }
+                slots.append(StagedSlot(requested: item.path, expectedSize: item.size, stagedURL: nil, sha256: nil))
+            }
+            lock.lock()
+            transfers[tid] = ActiveTransfer(
+                uploadToken: tok,
+                senderName: offer.senderName,
+                destination: offer.destination,
+                kind: .folder,
+                rootName: rootName,
+                destDir: destDir,
+                stagingDir: stagingDir,
+                slots: slots,
+                created: Date()
+            )
+            lock.unlock()
+            return .json(200, OfferResponse(
+                status: "accepted",
+                transferID: tid,
+                uploadToken: tok,
+                clipboard: nil,
+                savedAs: nil,
+                pollAfterMs: nil
+            ))
+        }
+    }
+
+    private func handleCommit(transferID: String, headers: [String: String], req: CommitRequest) -> HTTPResponse {
+        guard let store else { return .error(500, "Store unavailable") }
+        let token = headers["x-ferry-upload-token"] ?? ""
+        lock.lock()
+        guard let transfer = transfers[transferID] else {
+            lock.unlock()
+            return .error(404, "Unknown or expired transfer")
+        }
+        guard FerryCrypto.constantTimeEqualHex(transfer.uploadToken, token) else {
+            lock.unlock()
+            return .error(403, "Invalid upload token")
+        }
+        transfers.removeValue(forKey: transferID)
+        lock.unlock()
+
+        let expectedByIdx = Dictionary(uniqueKeysWithValues: req.items.map { ($0.index, $0.sha256) })
+        guard expectedByIdx.count == transfer.slots.count else {
+            cleanup(transfer)
+            return .error(400, "Commit item count mismatch")
+        }
+        for (i, slot) in transfer.slots.enumerated() {
+            guard slot.stagedURL != nil, let actual = slot.sha256, expectedByIdx[i] == actual else {
+                cleanup(transfer)
+                return .error(400, "Item \(i) missing or SHA-256 mismatch")
+            }
+        }
+
+        let isTemp = transfer.destination.isTemporary
+        let subdirName = isTemp ? "Temporary" : "Inbox"
+        var expiresAt: UInt64?
+        if case .temporary(let lt) = transfer.destination {
+            expiresAt = UInt64(Date().timeIntervalSince1970) + lt.seconds
+        }
+
+        if transfer.kind == .files {
+            var saved: [SavedItem] = []
+            for slot in transfer.slots {
+                guard let staged = slot.stagedURL, let sha = slot.sha256 else { continue }
+                guard let finalURL = try? moveDedup(from: staged, into: transfer.destDir, requested: slot.requested) else {
+                    return .error(500, "Commit failed for \(slot.requested)")
+                }
+                let finalName = finalURL.lastPathComponent
+                saved.append(SavedItem(
+                    requested: slot.requested,
+                    savedAs: finalName,
+                    size: slot.expectedSize,
+                    sha256: sha,
+                    expires: expiresAt
+                ))
+                store.addReceived(ReceivedRecord(
+                    id: FerryCrypto.randomHex(8),
+                    timestamp: Date(),
+                    senderName: transfer.senderName,
+                    kind: "file",
+                    title: finalName,
+                    relativePath: "\(subdirName)/\(finalName)",
+                    textContent: nil,
+                    size: slot.expectedSize,
+                    isTemporary: isTemp,
+                    expiresAt: expiresAt
+                ))
+            }
+            return .json(200, CommitResponse(status: "committed", saved: saved))
+        } else if transfer.kind == .folder, let stagingDir = transfer.stagingDir, let rootName = transfer.rootName {
+            guard let finalRootURL = try? moveDedupFolder(from: stagingDir, into: transfer.destDir, rootName: rootName) else {
+                try? FileManager.default.removeItem(at: stagingDir)
+                return .error(500, "Folder commit failed")
+            }
+            let finalRoot = finalRootURL.lastPathComponent
+            let totalSize = transfer.slots.reduce(UInt64(0)) { $0 + $1.expectedSize }
+            let saved = transfer.slots.map { slot in
+                SavedItem(
+                    requested: "\(rootName)/\(slot.requested)",
+                    savedAs: "\(finalRoot)/\(slot.requested)",
+                    size: slot.expectedSize,
+                    sha256: slot.sha256 ?? "",
+                    expires: expiresAt
+                )
+            }
+            store.addReceived(ReceivedRecord(
+                id: FerryCrypto.randomHex(8),
+                timestamp: Date(),
+                senderName: transfer.senderName,
+                kind: "folder",
+                title: "\(finalRoot)/ (\(transfer.slots.count) files)",
+                relativePath: "\(subdirName)/\(finalRoot)",
+                textContent: nil,
+                size: totalSize,
+                isTemporary: isTemp,
+                expiresAt: expiresAt
+            ))
+            return .json(200, CommitResponse(status: "committed", saved: saved))
+        }
+
+        return .error(500, "Unsupported transfer state")
+    }
+
+    private func handleCancel(transferID: String, headers: [String: String]) -> HTTPResponse {
+        let token = headers["x-ferry-upload-token"] ?? ""
+        lock.lock()
+        guard let transfer = transfers[transferID] else {
+            lock.unlock()
+            return .error(404, "Transfer not found")
+        }
+        guard FerryCrypto.constantTimeEqualHex(transfer.uploadToken, token) else {
+            lock.unlock()
+            return .error(403, "Invalid upload token")
+        }
+        transfers.removeValue(forKey: transferID)
+        lock.unlock()
+        cleanup(transfer)
+        return .json(200, ["status": "cancelled"])
+    }
+
+    private func cleanup(_ transfer: ActiveTransfer) {
+        if let dir = transfer.stagingDir {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        for slot in transfer.slots {
+            if let u = slot.stagedURL {
+                try? FileManager.default.removeItem(at: u)
+            }
+        }
+    }
+
+    private func handleJoinStart(_ req: JoinStartRequest) -> HTTPResponse {
+        guard let cPubData = Data(hex: req.clientEphemeralPub), cPubData.count == 32,
+              let cPub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: cPubData) else {
+            return .error(400, "Invalid client ephemeral key")
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        guard var inv = invite, inv.expiresAt > Date(), inv.failures < 5 else {
+            invite = nil
+            return .error(403, "No active invite window")
+        }
+        let sPriv = Curve25519.KeyAgreement.PrivateKey()
+        guard let shared = try? sPriv.sharedSecretFromKeyAgreement(with: cPub),
+              let salt = try? FerryCrypto.randomBytes(16) else {
+            return .error(500, "Key agreement failed")
+        }
+        let sid = FerryCrypto.randomHex(16)
+        inv.sessions[sid] = JoinSession(
+            shared: shared.withUnsafeBytes { Data($0) },
+            salt: salt,
+            created: Date()
+        )
+        invite = inv
+        return .json(200, JoinStartResponse(
+            sessionID: sid,
+            serverEphemeralPub: sPriv.publicKey.rawRepresentation.hexString,
+            salt: salt.hexString
+        ))
+    }
+
+    private func handleJoinFinish(_ req: JoinFinishRequest) -> HTTPResponse {
+        guard let store, let fk = store.fleetKey else {
+            return .error(500, "Fleet key unavailable")
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        guard var inv = invite, inv.expiresAt > Date(), inv.failures < 5 else {
+            invite = nil
+            return .error(403, "Invite expired or locked")
+        }
+        guard let sess = inv.sessions.removeValue(forKey: req.sessionID) else {
+            return .error(400, "Unknown join session")
+        }
+        guard let (macKey, aeadKey) = try? FerryCrypto.deriveJoinKeys(
+            sharedSecret: sess.shared,
+            pin: inv.pin,
+            salt: sess.salt,
+            serverCertFP: certFP,
+            sessionID: req.sessionID
+        ) else {
+            return .error(500, "Key derivation failed")
+        }
+        let expected = FerryCrypto.macJoin(macKey: macKey, label: "client")
+        if !FerryCrypto.constantTimeEqualHex(expected, req.clientMac) {
+            inv.failures += 1
+            invite = inv.failures >= 5 ? nil : inv
+            return .error(403, inv.failures >= 5 ? "Wrong PIN — invite locked" : "Wrong PIN")
+        }
+        invite = inv
+        guard let (nonceHex, ctHex) = try? FerryCrypto.encryptFleetKey(
+            aeadKey: aeadKey,
+            fleetKey: fk,
+            serverCertFP: certFP,
+            sessionID: req.sessionID
+        ) else {
+            return .error(500, "Encryption failed")
+        }
+        return .json(200, JoinFinishResponse(
+            nonce: nonceHex,
+            ciphertext: ctHex,
+            serverMac: FerryCrypto.macJoin(macKey: macKey, label: "server"),
+            fleetID: fk.fleetID
+        ))
+    }
+
+    private func writeDedupFile(data: Data, in dir: URL, requested: String) throws -> URL {
+        let fm = FileManager.default
+        for attempt in 0..<10_000 {
+            let name = FerryValidation.dedupName(requested, attempt: attempt)
+            let target = dir.appendingPathComponent(name)
+            if !fm.fileExists(atPath: target.path) {
+                try data.write(to: target, options: .withoutOverwriting)
+                return target
+            }
+        }
+        throw NSError(domain: "FerryStorage", code: 1)
+    }
+
+    private func moveDedup(from staged: URL, into dir: URL, requested: String) throws -> URL {
+        let fm = FileManager.default
+        for attempt in 0..<10_000 {
+            let name = FerryValidation.dedupName(requested, attempt: attempt)
+            let target = dir.appendingPathComponent(name)
+            if !fm.fileExists(atPath: target.path) {
+                do {
+                    try fm.moveItem(at: staged, to: target)
+                    return target
+                } catch {
+                    if fm.fileExists(atPath: target.path) { continue }
+                    throw error
+                }
+            }
+        }
+        throw NSError(domain: "FerryStorage", code: 2)
+    }
+
+    private func moveDedupFolder(from stagedDir: URL, into dir: URL, rootName: String) throws -> URL {
+        let fm = FileManager.default
+        for attempt in 0..<10_000 {
+            let name = attempt == 0 ? rootName : "\(rootName) (\(attempt + 1))"
+            let target = dir.appendingPathComponent(name, isDirectory: true)
+            if !fm.fileExists(atPath: target.path) {
+                try fm.moveItem(at: stagedDir, to: target)
+                return target
+            }
+        }
+        throw NSError(domain: "FerryStorage", code: 3)
+    }
+}
+
+// MARK: - Streaming HTTP/1.1 Connection Reader
+
+private final class ConnectionReader {
+    private let conn: NWConnection
+    private let engine: ServerEngine
+    private var buffer = Data()
+
+    private struct StreamState {
+        let prep: ServerEngine.UploadPrep
+        let fileHandle: FileHandle
+        var hasher: SHA256
+        var remaining: UInt64
+        let keepAlive: Bool
+    }
+
+    private var activeStream: StreamState?
+    private var pendingSimple: (method: String, target: String, headers: [String: String], contentLength: Int, keepAlive: Bool)?
+
+    init(conn: NWConnection, engine: ServerEngine) {
+        self.conn = conn
+        self.engine = engine
+    }
+
+    func start() {
+        readNext()
+    }
+
+    private func readNext() {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                self.handleIncoming(data)
+            }
+            if error != nil || isComplete {
+                self.abortStream()
+                self.conn.cancel()
+                return
+            }
+            self.readNext()
+        }
+    }
+
+    private func abortStream() {
+        if let st = activeStream {
+            try? st.fileHandle.close()
+            try? FileManager.default.removeItem(at: st.prep.stagingURL)
+            activeStream = nil
+        }
+    }
+
+    private func handleIncoming(_ chunk: Data) {
+        if activeStream != nil {
+            consumeStreamData(chunk)
+            return
+        }
+        buffer.append(chunk)
+        processBuffer()
+    }
+
+    private func consumeStreamData(_ data: Data) {
+        guard var st = activeStream else { return }
+        let take = min(UInt64(data.count), st.remaining)
+        let slice = data.prefix(Int(take))
+        if !slice.isEmpty {
+            do {
+                try st.fileHandle.write(contentsOf: slice)
+                st.hasher.update(data: slice)
+                st.remaining -= take
+            } catch {
+                try? st.fileHandle.close()
+                try? FileManager.default.removeItem(at: st.prep.stagingURL)
+                activeStream = nil
+                sendAndMaybeClose(ServerEngine.HTTPResponse.error(500, "Disk write error"), keepAlive: false)
+                return
+            }
+        }
+        if st.remaining == 0 {
+            try? st.fileHandle.synchronize()
+            try? st.fileHandle.close()
+            let sha = Data(st.hasher.finalize()).hexString
+            let keepAlive = st.keepAlive
+            let prep = st.prep
+            activeStream = nil
+            let resp = engine.finishItemUpload(prep: prep, sha256: sha)
+            sendAndMaybeClose(resp, keepAlive: keepAlive)
+            if Int(take) < data.count {
+                buffer.append(data.dropFirst(Int(take)))
+                processBuffer()
+            }
+        } else {
+            activeStream = st
+        }
+    }
+
+    private func processBuffer() {
+        while true {
+            if let pending = pendingSimple {
+                guard buffer.count >= pending.contentLength else { return }
+                let body = Data(buffer.prefix(pending.contentLength))
+                buffer.removeFirst(pending.contentLength)
+                pendingSimple = nil
+                let resp = engine.handleSimpleRequest(
+                    method: pending.method,
+                    target: pending.target,
+                    headers: pending.headers,
+                    body: body
+                )
+                sendAndMaybeClose(resp, keepAlive: pending.keepAlive)
+                continue
+            }
+
+            let sep = Data("\r\n\r\n".utf8)
+            guard let range = buffer.range(of: sep) else {
+                if buffer.count > 64 * 1024 {
+                    sendAndMaybeClose(.error(413, "Headers too large"), keepAlive: false)
+                }
+                return
+            }
+            let headData = buffer.prefix(upTo: range.lowerBound)
+            buffer.removeSubrange(buffer.startIndex..<range.upperBound)
+
+            guard let headStr = String(data: headData, encoding: .utf8) else {
+                sendAndMaybeClose(.error(400, "Invalid HTTP headers"), keepAlive: false)
+                return
+            }
+            let lines = headStr.components(separatedBy: "\r\n")
+            guard let reqLine = lines.first else {
+                sendAndMaybeClose(.error(400, "Empty request"), keepAlive: false)
+                return
+            }
+            let reqParts = reqLine.split(separator: " ")
+            guard reqParts.count >= 2 else {
+                sendAndMaybeClose(.error(400, "Malformed request line"), keepAlive: false)
+                return
+            }
+            let method = String(reqParts[0])
+            let target = String(reqParts[1])
+            var headers: [String: String] = [:]
+            for line in lines.dropFirst() {
+                if let colon = line.firstIndex(of: ":") {
+                    let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                    let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    headers[k] = v
+                }
+            }
+            let contentLength = UInt64(headers["content-length"] ?? "0") ?? 0
+            let keepAlive = (headers["connection"]?.lowercased() != "close")
+            let path = String(target.split(separator: "?", maxSplits: 1)[0])
+
+            if method == "PUT" && path.hasPrefix("/v2/transfers/") {
+                switch engine.prepareItemUpload(path: path, headers: headers) {
+                case .failure(let errResp):
+                    sendAndMaybeClose(errResp, keepAlive: false)
+                    return
+                case .success(let prep):
+                    guard contentLength == prep.expectedSize else {
+                        sendAndMaybeClose(.error(400, "Content-Length mismatch"), keepAlive: false)
+                        return
+                    }
+                    FileManager.default.createFile(atPath: prep.stagingURL.path, contents: nil)
+                    guard let fh = try? FileHandle(forWritingTo: prep.stagingURL) else {
+                        sendAndMaybeClose(.error(500, "Could not open staging file"), keepAlive: false)
+                        return
+                    }
+                    let leftover = buffer
+                    buffer.removeAll(keepingCapacity: true)
+                    if contentLength == 0 {
+                        try? fh.close()
+                        let sha = Data(SHA256().finalize()).hexString
+                        let resp = engine.finishItemUpload(prep: prep, sha256: sha)
+                        sendAndMaybeClose(resp, keepAlive: keepAlive)
+                        if !leftover.isEmpty {
+                            buffer = leftover
+                            continue
+                        }
+                        return
+                    }
+                    activeStream = StreamState(
+                        prep: prep,
+                        fileHandle: fh,
+                        hasher: SHA256(),
+                        remaining: contentLength,
+                        keepAlive: keepAlive
+                    )
+                    if !leftover.isEmpty {
+                        consumeStreamData(leftover)
+                    }
+                    return
+                }
+            } else {
+                guard contentLength <= 1024 * 1024 else {
+                    sendAndMaybeClose(.error(413, "Payload too large"), keepAlive: false)
+                    return
+                }
+                pendingSimple = (method, target, headers, Int(contentLength), keepAlive)
+            }
+        }
+    }
+
+    private func sendAndMaybeClose(_ resp: ServerEngine.HTTPResponse, keepAlive: Bool) {
+        let data = resp.serialize(keepAlive: keepAlive)
+        conn.send(content: data, completion: .contentProcessed { [weak self] _ in
+            if !keepAlive {
+                self?.conn.cancel()
+            }
+        })
+    }
+}

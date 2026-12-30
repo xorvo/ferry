@@ -1,0 +1,230 @@
+import CryptoKit
+import Foundation
+import UIKit
+
+/// Shared App Group persistent state used by both the main Ferry app and FerryShare extension.
+public final class FerryStore: ObservableObject {
+    public static let shared = FerryStore()
+
+    public struct State: Codable {
+        public var deviceID: String
+        public var ed25519SeedHex: String
+        public var deviceName: String
+        public var port: UInt16
+        public var policy: FerryPolicy
+        public var fleetKeyHex: String?
+        public var blockedDevices: Set<String>
+        public var cachedPeers: [String: CachedPeer]
+        public var manualHosts: [String] // e.g. ["100.65.53.24:7337"]
+        public var received: [ReceivedRecord]
+    }
+
+    @Published public private(set) var state: State
+
+    private let stateURL: URL
+    private let encoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        e.dateEncodingStrategy = .iso8601
+        return e
+    }()
+    private let decoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.dateDecodingStrategy = .iso8601
+        return d
+    }()
+
+    public init() {
+        let baseDir = FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: FerryConstants.appGroupID)
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        self.stateURL = baseDir.appendingPathComponent("ferry-state-v2.json")
+
+        if let data = try? Data(contentsOf: stateURL),
+           let loaded = try? decoder.decode(State.self, from: data) {
+            self.state = loaded
+        } else {
+            let signing = Curve25519.Signing.PrivateKey()
+            let pub = signing.publicKey.rawRepresentation
+            let deviceID = Data(SHA256.hash(data: pub)).prefix(16).hexString
+            let defaultName = Self.cleanDeviceName(UIDevice.current.name)
+            self.state = State(
+                deviceID: deviceID,
+                ed25519SeedHex: signing.rawRepresentation.hexString,
+                deviceName: defaultName,
+                port: FerryConstants.defaultPort,
+                policy: .fleetOnly,
+                fleetKeyHex: nil,
+                blockedDevices: [],
+                cachedPeers: [:],
+                manualHosts: [],
+                received: []
+            )
+            saveLocked()
+        }
+    }
+
+    public func reload() {
+        guard let data = try? Data(contentsOf: stateURL),
+              let loaded = try? decoder.decode(State.self, from: data) else { return }
+        DispatchQueue.main.async {
+            self.state = loaded
+        }
+    }
+
+    public var fleetKey: FleetKey? {
+        guard let hex = state.fleetKeyHex else { return nil }
+        return try? FleetKey.fromHex(hex)
+    }
+
+    public var deviceID: String { state.deviceID }
+    public var deviceName: String { state.deviceName }
+    public var port: UInt16 { state.port }
+    public var policy: FerryPolicy { state.policy }
+
+    public func setFleetKey(_ key: FleetKey?) {
+        mutate { $0.fleetKeyHex = key?.hex }
+    }
+
+    public func setDeviceName(_ name: String) {
+        let clean = Self.cleanDeviceName(name)
+        guard !clean.isEmpty else { return }
+        mutate { $0.deviceName = clean }
+    }
+
+    public func setPolicy(_ policy: FerryPolicy) {
+        mutate { $0.policy = policy }
+    }
+
+    public func addManualHost(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let normalized = trimmed.contains(":") ? trimmed : "\(trimmed):\(FerryConstants.defaultPort)"
+        mutate {
+            if !$0.manualHosts.contains(normalized) {
+                $0.manualHosts.append(normalized)
+            }
+        }
+    }
+
+    public func removeManualHost(_ host: String) {
+        mutate { $0.manualHosts.removeAll { $0 == host } }
+    }
+
+    public func upsertCachedPeer(
+        deviceID: String,
+        name: String,
+        platform: String,
+        endpoint: String,
+        folders: [String],
+        temporary: Bool
+    ) {
+        let now = UInt64(Date().timeIntervalSince1970)
+        mutate { st in
+            if var existing = st.cachedPeers[deviceID] {
+                existing.name = name
+                existing.platform = platform
+                existing.lastSeen = now
+                existing.folders = folders
+                existing.temporary = temporary
+                if !existing.endpoints.contains(endpoint) {
+                    existing.endpoints.insert(endpoint, at: 0)
+                    if existing.endpoints.count > 6 {
+                        existing.endpoints = Array(existing.endpoints.prefix(6))
+                    }
+                }
+                st.cachedPeers[deviceID] = existing
+            } else {
+                st.cachedPeers[deviceID] = CachedPeer(
+                    deviceID: deviceID,
+                    name: name,
+                    platform: platform,
+                    endpoints: [endpoint],
+                    lastSeen: now,
+                    folders: folders,
+                    temporary: temporary
+                )
+            }
+        }
+    }
+
+    public func addReceived(_ record: ReceivedRecord) {
+        mutate { st in
+            st.received.insert(record, at: 0)
+            if st.received.count > 100 {
+                st.received = Array(st.received.prefix(100))
+            }
+        }
+    }
+
+    public func removeReceived(id: String) {
+        mutate { st in
+            st.received.removeAll { $0.id == id }
+        }
+    }
+
+    public func sweepExpiredTemporary() {
+        let now = UInt64(Date().timeIntervalSince1970)
+        let docs = Self.documentsDirectory
+        var removedIDs: Set<String> = []
+        for rec in state.received where rec.isTemporary {
+            if let exp = rec.expiresAt, exp <= now {
+                if let rel = rec.relativePath {
+                    let full = docs.appendingPathComponent(rel)
+                    try? FileManager.default.removeItem(at: full)
+                }
+                removedIDs.insert(rec.id)
+            }
+        }
+        if !removedIDs.isEmpty {
+            mutate { st in
+                st.received.removeAll { removedIDs.contains($0.id) }
+            }
+        }
+    }
+
+    public static var documentsDirectory: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+    }
+
+    public static var inboxDirectory: URL {
+        let dir = documentsDirectory.appendingPathComponent("Inbox", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    public static var temporaryDirectory: URL {
+        let dir = documentsDirectory.appendingPathComponent("Temporary", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func mutate(_ block: @escaping (inout State) -> Void) {
+        if Thread.isMainThread {
+            var next = state
+            block(&next)
+            state = next
+            saveLocked()
+        } else {
+            DispatchQueue.main.sync {
+                var next = self.state
+                block(&next)
+                self.state = next
+                self.saveLocked()
+            }
+        }
+    }
+
+    private func saveLocked() {
+        if let data = try? encoder.encode(state) {
+            try? data.write(to: stateURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
+
+    private static func cleanDeviceName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = String(trimmed.prefix(32))
+        return clean.isEmpty ? "iPhone" : clean
+    }
+}
