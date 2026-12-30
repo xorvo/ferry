@@ -1,21 +1,42 @@
 [package]
 name = "ferry"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
-description = "Send files to your own computers over SSH on a LAN or Tailscale"
+description = "Cross-platform AirDrop replacement over LAN and Tailscale"
 
 [dependencies]
+aes-gcm = "0.10"
 anyhow = "1"
+base64 = "0.22"
+bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
 crossterm = "0.28"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+if-addrs = "0.13"
 libc = "0.2"
+mdns-sd = "0.13"
+qrcode = { version = "0.14", default-features = false }
+rand = "0.8"
 ratatui = { version = "0.28", default-features = false, features = ["crossterm"] }
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+subtle = "2"
 tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [profile.release]
 strip = true

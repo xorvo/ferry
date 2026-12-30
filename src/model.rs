@@ -1,16 +1,44 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File, OpenOptions},
+    net::SocketAddr,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
 
 pub const INBOX: &str = "Inbox";
+pub const DEFAULT_PORT: u16 = 7337;
 pub const MAX_FOLDERS: usize = 32;
+pub const MAX_FOLDER_ITEMS: usize = 10_000;
+pub const MAX_FOLDER_DEPTH: usize = 64;
+pub const MAX_TEXT_BYTES: usize = 1024 * 1024; // 1 MiB
+pub const MAX_JSON_BYTES: usize = 1024 * 1024; // 1 MiB
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Policy {
+    #[default]
+    #[value(name = "fleet-only")]
+    FleetOnly,
+    #[value(name = "open")]
+    Open,
+    #[value(name = "ask")]
+    Ask,
+}
+
+impl Policy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FleetOnly => "fleet-only",
+            Self::Open => "open",
+            Self::Ask => "ask",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 pub enum Lifetime {
@@ -59,49 +87,35 @@ impl Destination {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Device {
-    pub name: String,
-    pub host: String,
-    pub folders: Vec<String>,
-    pub temporary: bool,
-    pub default: Destination,
+pub fn platform_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        "unix"
+    }
 }
 
-impl Device {
-    pub fn options(&self) -> Vec<Destination> {
-        let mut items: Vec<_> = self
-            .folders
-            .iter()
-            .cloned()
-            .map(Destination::Folder)
-            .collect();
-        if self.temporary {
-            items.extend(
-                [Lifetime::Quarter, Lifetime::Hour, Lifetime::Day].map(Destination::Temporary),
-            );
+pub fn default_device_name() -> String {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc == 0 {
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if let Ok(raw) = std::str::from_utf8(&buf[..len]) {
+            let short = raw.split('.').next().unwrap_or(raw).trim();
+            let cleaned: String = short
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' '))
+                .take(32)
+                .collect();
+            let cleaned = cleaned.trim().to_owned();
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
         }
-        items
     }
-
-    pub fn check(&self) -> Result<()> {
-        alias(&self.name)?;
-        host(&self.host)?;
-        ensure!(
-            (1..=MAX_FOLDERS).contains(&self.folders.len()),
-            "Invalid destination list"
-        );
-        for name in &self.folders {
-            alias(name)?;
-        }
-        ensure!(
-            self.options().contains(&self.default),
-            "Destination unavailable on {}. Check 'ferry devices' or pair again.",
-            self.name
-        );
-        Ok(())
-    }
+    "ferry-device".into()
 }
 
 pub fn alias(s: &str) -> Result<()> {
@@ -115,17 +129,53 @@ pub fn alias(s: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn host(s: &str) -> Result<()> {
+pub fn display_name(s: &str) -> Result<()> {
+    let trimmed = s.trim();
     ensure!(
-        (1..=255).contains(&s.len())
-            && !s.starts_with('-')
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"@-_.:".contains(&b))
-            && s.split('@').count() <= 2
-            && s.split('@').all(|p| !p.is_empty() && !p.starts_with('-')),
-        "Use an SSH alias, hostname or user@host"
+        !trimmed.is_empty()
+            && trimmed.len() <= 32
+            && !trimmed.chars().any(|c| c.is_control()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+        "Device name must be 1–32 visible UTF-8 characters"
     );
     Ok(())
+}
+
+pub fn valid_filename(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 255
+            && !name.starts_with('.')
+            && !name.contains(['/', '\\'])
+            && !name.chars().any(|c| c.is_control()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+        "Expected a visible UTF-8 file name without separators or control characters"
+    );
+    Ok(())
+}
+
+pub fn valid_rel_path(rel: &str) -> Result<PathBuf> {
+    ensure!(
+        !rel.is_empty() && !rel.starts_with('/') && !rel.ends_with('/') && !rel.contains('\\'),
+        "Invalid relative path: {rel:?}"
+    );
+    let mut out = PathBuf::new();
+    let mut depth = 0usize;
+    for seg in rel.split('/') {
+        depth += 1;
+        ensure!(depth <= MAX_FOLDER_DEPTH, "Folder nesting exceeds limit");
+        ensure!(
+            !seg.is_empty()
+                && seg.len() <= 255
+                && seg != "."
+                && seg != ".."
+                && !seg.chars().any(|c| c.is_control()
+                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+            "Invalid path segment {seg:?}"
+        );
+        out.push(seg);
+    }
+    Ok(out)
 }
 
 pub fn home() -> Result<PathBuf> {
@@ -136,6 +186,10 @@ pub fn home() -> Result<PathBuf> {
 
 pub fn state() -> Result<PathBuf> {
     Ok(home()?.join(".config/ferry"))
+}
+
+pub fn control_socket_path() -> Result<PathBuf> {
+    Ok(state()?.join("control.sock"))
 }
 
 pub fn private_dir(dir: &Path) -> Result<()> {
@@ -164,11 +218,40 @@ pub fn lock_file(name: &str) -> Result<File> {
         .open(dir.join(name))?)
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
-    pub devices: Vec<Device>,
+    #[serde(default = "default_device_name")]
+    pub name: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub policy: Policy,
+    #[serde(default)]
+    pub fleet_key: Option<String>,
+    #[serde(default)]
     pub folders: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    pub defaults: BTreeMap<String, Destination>,
+    #[serde(default)]
+    pub blocked_devices: BTreeSet<String>,
+}
+
+fn default_port() -> u16 {
+    DEFAULT_PORT
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            name: default_device_name(),
+            port: DEFAULT_PORT,
+            policy: Policy::FleetOnly,
+            fleet_key: None,
+            folders: BTreeMap::new(),
+            defaults: BTreeMap::new(),
+            blocked_devices: BTreeSet::new(),
+        }
+    }
 }
 
 impl Config {
@@ -181,9 +264,8 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e.into()),
         };
-        for d in &cfg.devices {
-            d.check()?;
-        }
+        display_name(&cfg.name)?;
+        ensure!(cfg.port > 0, "Invalid port in config");
         ensure!(cfg.folders.len() < MAX_FOLDERS, "Too many folders");
         for (name, path) in &cfg.folders {
             alias(name)?;
@@ -192,18 +274,20 @@ impl Config {
         Ok(cfg)
     }
 
-    pub fn edit(update: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+    pub fn edit(update: impl FnOnce(&mut Self) -> Result<()>) -> Result<Self> {
         let lock = lock_file("config.lock")?;
         lock.lock()?;
         let mut cfg = Self::read()?;
         update(&mut cfg)?;
+        display_name(&cfg.name)?;
         let dir = state()?;
+        private_dir(&dir)?;
         let f = NamedTempFile::new_in(&dir)?;
         serde_json::to_writer_pretty(&f, &cfg)?;
         f.as_file().sync_all()?;
         f.persist(dir.join("config.json"))?;
         File::open(dir)?.sync_all()?;
-        Ok(())
+        Ok(cfg)
     }
 
     pub fn folder_names(&self) -> Vec<String> {
@@ -229,5 +313,93 @@ impl Config {
             "Folder moved or unavailable"
         );
         Ok(dir.clone())
+    }
+
+    pub fn default_for(&self, device_id: &str, name: &str) -> Destination {
+        self.defaults
+            .get(device_id)
+            .or_else(|| self.defaults.get(name))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedPeer {
+    pub device_id: String,
+    pub name: String,
+    pub platform: String,
+    pub addrs: Vec<SocketAddr>,
+    pub last_seen: u64,
+    #[serde(default)]
+    pub folders: Vec<String>,
+    #[serde(default)]
+    pub temporary: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct PeerCache {
+    pub peers: BTreeMap<String, CachedPeer>,
+}
+
+impl PeerCache {
+    pub fn read() -> Result<Self> {
+        let path = state()?.join("peers.json");
+        match File::open(&path) {
+            Ok(f) => Ok(serde_json::from_reader(f).unwrap_or_default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn upsert(peer: CachedPeer) -> Result<()> {
+        let lock = lock_file("peers.lock")?;
+        lock.lock()?;
+        let mut cache = Self::read()?;
+        if let Some(existing) = cache.peers.get_mut(&peer.device_id) {
+            existing.name = peer.name;
+            existing.platform = peer.platform;
+            existing.last_seen = peer.last_seen;
+            existing.folders = peer.folders;
+            existing.temporary = peer.temporary;
+            for addr in peer.addrs {
+                if !existing.addrs.contains(&addr) {
+                    existing.addrs.insert(0, addr);
+                }
+            }
+            existing.addrs.truncate(8);
+        } else {
+            cache.peers.insert(peer.device_id.clone(), peer);
+        }
+        let dir = state()?;
+        private_dir(&dir)?;
+        let f = NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer_pretty(&f, &cache)?;
+        f.as_file().sync_all()?;
+        f.persist(dir.join("peers.json"))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_filenames_and_rel_paths() {
+        assert!(valid_filename("photo.jpg").is_ok());
+        assert!(valid_filename("京都 'test'.pdf").is_ok());
+        assert!(valid_filename(".hidden").is_err());
+        assert!(valid_filename("../etc").is_err());
+        assert!(valid_filename("a/b").is_err());
+        assert!(valid_filename("a\\b").is_err());
+        assert!(valid_filename("x\u{202e}exe").is_err());
+
+        assert!(valid_rel_path("day1/img.jpg").is_ok());
+        assert!(valid_rel_path("a/.gitkeep").is_ok());
+        assert!(valid_rel_path("/abs/path").is_err());
+        assert!(valid_rel_path("a/../b").is_err());
+        assert!(valid_rel_path("a//b").is_err());
+        assert!(valid_rel_path("a\\b").is_err());
     }
 }

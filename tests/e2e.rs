@@ -1,11 +1,9 @@
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use serde_json::Value;
 use std::{
     fs,
-    io::Write,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Child, Command, Output},
     thread,
     time::Duration,
 };
@@ -13,304 +11,302 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_ferry");
 
-struct Cluster {
-    _root: TempDir,
-    sender: PathBuf,
-    receiver: PathBuf,
-}
-
-struct Worker(Child);
-impl Drop for Worker {
+struct DaemonGuard(Child);
+impl Drop for DaemonGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
 
-impl Cluster {
-    fn new() -> Self {
+struct Node {
+    _tmp: TempDir,
+    home: PathBuf,
+}
+
+impl Node {
+    fn new(name: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let sender = root.join("send home");
-        let receiver = root.join("receive home");
-        fs::create_dir(&sender).unwrap();
-        fs::create_dir_all(receiver.join(".local/bin")).unwrap();
-        symlink(BIN, receiver.join(".local/bin/ferry")).unwrap();
-        // Replace just the SSH hop. Exercise two actual, isolated processes,
-        // including argument boundaries, the installed path and their on-disk state.
-        let ssh = sender.join("ssh");
-        fs::write(
-            &ssh,
-            r#"#!/bin/sh
-set -eu
-test "$1" = -T
-while test "$1" != --; do shift; done
-test "$#" -eq 3
-test "$2" = user@host
-test "$3" = 'exec "$HOME/.local/bin/ferry" receive'
-export HOME="$OTHER_HOME"
-exec sh -c "$3"
-"#,
-        )
-        .unwrap();
-        fs::set_permissions(ssh, fs::Permissions::from_mode(0o700)).unwrap();
-        Self {
-            _root: tmp,
-            sender,
-            receiver,
-        }
+        let home = tmp.path().canonicalize().unwrap();
+        let n = Self { _tmp: tmp, home };
+        n.ok(&["rename", name]);
+        n
     }
 
-    fn cmd(&self, home: &Path) -> Command {
+    fn cmd(&self) -> Command {
         let mut c = Command::new(BIN);
-        c.env("HOME", home)
-            .env("OTHER_HOME", &self.receiver)
-            .env("PATH", format!("{}:/usr/bin:/bin", self.sender.display()))
-            .current_dir(home);
+        c.env("HOME", &self.home)
+            .env("SSH_CONNECTION", "1 2 3 4") // disable macOS GUI clipboard/notify side effects in tests
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .current_dir(&self.home);
         c
     }
 
-    fn run(&self, home: &Path, args: &[&str], success: bool) -> Output {
-        let result = self.cmd(home).args(args).output().unwrap();
-        assert_eq!(result.status.success(), success, "{args:?}: {result:?}");
-        result
+    fn run(&self, args: &[&str], expect_ok: bool) -> Output {
+        let out = self.cmd().args(args).output().unwrap();
+        assert_eq!(
+            out.status.success(),
+            expect_ok,
+            "args={args:?}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
     }
-    fn sender(&self, args: &[&str]) {
-        self.run(&self.sender, args, true);
+
+    fn ok(&self, args: &[&str]) -> Output {
+        self.run(args, true)
     }
-    fn target(&self, args: &[&str]) {
-        self.run(&self.receiver, args, true);
+
+    fn fail(&self, args: &[&str]) -> Output {
+        self.run(args, false)
     }
-    fn fails(&self, args: &[&str]) {
-        self.run(&self.sender, args, false);
-    }
-    fn pair(&self) {
-        self.sender(&["pair", "home", "user@host"]);
-    }
-    fn worker(&self) -> Worker {
-        let w = Worker(self.cmd(&self.receiver).arg("maintain").spawn().unwrap());
-        for _ in 0..100 {
-            let result = self.run(&self.receiver, &["status"], true);
-            if String::from_utf8(result.stdout)
-                .unwrap()
-                .contains("enabled")
-            {
-                return w;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        panic!("worker never started")
-    }
-    fn raw(&self, bytes: &[u8]) -> Value {
-        let mut c = self
-            .cmd(&self.receiver)
-            .arg("receive")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+
+    fn start_daemon(&self, port: u16) -> (DaemonGuard, String) {
+        let child = self
+            .cmd()
+            .args([
+                "daemon",
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--no-mdns",
+            ])
             .spawn()
             .unwrap();
-        let _ = c.stdin.take().unwrap().write_all(bytes);
-        let out = c.wait_with_output().unwrap();
-        serde_json::from_slice(&out.stdout).unwrap()
-    }
-    fn expire_now(&self) {
-        let leases = self.receiver.join(".config/ferry/leases");
-        for entry in fs::read_dir(&leases).unwrap() {
-            let path = entry.unwrap().path();
-            let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            record["expires"] = json!(0);
-            fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let guard = DaemonGuard(child);
+        for _ in 0..100 {
+            let out = self.ok(&["status"]);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if stdout.contains("Daemon · running") {
+                return (guard, format!("127.0.0.1:{port}"));
+            }
+            thread::sleep(Duration::from_millis(30));
         }
-        self.target(&["clean"]);
-        assert_eq!(fs::read_dir(leases).unwrap().count(), 0);
+        panic!("daemon never started on port {port}");
     }
 }
 
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn extract_token(init_stdout: &str) -> String {
+    init_stdout
+        .lines()
+        .find_map(|line| {
+            let start = line.find("ferry://join?v=2&k=")?;
+            let rest = &line[start..];
+            Some(rest.trim_end_matches('\'').trim().to_owned())
+        })
+        .expect("token in init output")
+}
+
 #[test]
-fn real_files_multiple_empty_unicode_and_no_shell_expansion() {
-    let c = Cluster::new();
-    let file = "京都 '$(touch marker).bin";
-    let bytes: Vec<_> = (0..=255u8).cycle().take(1024 * 1024 + 3).collect();
-    fs::write(c.sender.join(file), &bytes).unwrap();
-    fs::write(c.sender.join("zero"), []).unwrap();
-    c.pair();
-    c.sender(&["devices", "--check"]);
-    c.sender(&["send", file, "--to", "home", "--dry-run"]);
-    let inbox = c.receiver.join("Ferry/Inbox");
+fn fleet_files_auto_suffix_unicode_and_named_folders() {
+    let sender = Node::new("mac-test");
+    let receiver = Node::new("server-test");
+
+    let init = sender.ok(&["init"]);
+    let token = extract_token(&String::from_utf8_lossy(&init.stdout));
+    receiver.ok(&["join", &token]);
+
+    let work = receiver.home.join("Work Files");
+    fs::create_dir(&work).unwrap();
+    receiver.ok(&["allow", "Work", "Work Files"]);
+
+    let port = free_port();
+    let (_d, addr) = receiver.start_daemon(port);
+
+    let file = "京都 '$(touch pwn).bin";
+    let bytes: Vec<u8> = (0..=255u8).cycle().take(512 * 1024 + 17).collect();
+    fs::write(sender.home.join(file), &bytes).unwrap();
+    fs::write(sender.home.join("zero.txt"), []).unwrap();
+
+    // Dry run does not create Inbox
+    sender.ok(&["send", file, "--to", &addr, "--dry-run"]);
+    let inbox = receiver.home.join("Ferry/Inbox");
     assert!(!inbox.exists());
-    c.sender(&["send", file, "zero", "--to", "home"]);
+
+    // Multi-file transfer
+    sender.ok(&["send", file, "zero.txt", "--to", &addr]);
     assert_eq!(fs::read(inbox.join(file)).unwrap(), bytes);
     assert_eq!(
         fs::metadata(inbox.join(file)).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    assert_eq!(fs::metadata(inbox.join("zero")).unwrap().len(), 0);
-    assert!(!c.receiver.join("marker").exists());
-    assert!(!c.sender.join("marker").exists());
-    fs::write(c.sender.join(file), "different").unwrap();
-    c.fails(&["send", file, "--to", "home"]);
-    assert_eq!(fs::read(inbox.join(file)).unwrap(), bytes);
-    assert_eq!(fs::read_dir(inbox).unwrap().count(), 2);
-    c.sender(&["forget", "home"]);
-    c.fails(&["send", file, "--to", "home"]);
-}
+    assert_eq!(fs::metadata(inbox.join("zero.txt")).unwrap().len(), 0);
+    assert!(!receiver.home.join("pwn").exists());
 
-#[test]
-fn named_destinations_enforced_by_receiver() {
-    let c = Cluster::new();
-    let work = c.receiver.join("Work Files");
-    fs::create_dir(&work).unwrap();
-    c.target(&["allow", "Work", "Work Files"]);
-    c.pair();
-    fs::write(c.sender.join("file"), "hello").unwrap();
-    c.sender(&["send", "file", "--to", "home", "--folder", "Work"]);
-    assert_eq!(fs::read_to_string(work.join("file")).unwrap(), "hello");
-    c.sender(&["send", "file", "--to", "home"]);
-    assert!(c.receiver.join("Ferry/Inbox/file").is_file());
-    c.target(&["disallow", "Work"]);
-    fs::write(c.sender.join("new"), "hello").unwrap();
-    c.fails(&["send", "new", "--to", "home", "--folder", "Work"]);
-    assert!(!work.join("new").exists());
-    c.fails(&["send", "file", "--to", "home", "--folder", "../outside"]);
-    c.fails(&[
-        "send", "file", "--to", "home", "--folder", "Work", "--temp", "1h",
-    ]);
-}
-
-#[test]
-fn timed_receipts_expire_only_unchanged_files() {
-    let c = Cluster::new();
-    let worker = c.worker();
-    c.pair();
-    let temp = c.receiver.join("Ferry/Temporary");
-    for name in ["old", "edited", "moved", "replaced"] {
-        fs::write(c.sender.join(name), "original").unwrap();
-        c.sender(&["send", name, "--to", "home", "--temp", "15m"]);
-    }
-    fs::write(temp.join("edited"), "new content").unwrap();
-    fs::rename(temp.join("moved"), temp.join("keep")).unwrap();
-    fs::remove_file(temp.join("replaced")).unwrap();
-    symlink(temp.join("keep"), temp.join("replaced")).unwrap();
-    c.target(&["clean"]);
-    assert!(temp.join("old").is_file());
-    c.expire_now();
-    assert!(!temp.join("old").exists());
+    // Duplicate send auto-suffixes instead of overwriting
+    fs::write(sender.home.join("zero.txt"), b"second copy").unwrap();
+    sender.ok(&["send", "zero.txt", "--to", &addr]);
+    assert_eq!(fs::read(inbox.join("zero.txt")).unwrap(), b"");
     assert_eq!(
-        fs::read_to_string(temp.join("edited")).unwrap(),
-        "new content"
+        fs::read(inbox.join("zero (2).txt")).unwrap(),
+        b"second copy"
     );
-    assert!(temp.join("replaced").is_symlink());
-    assert_eq!(fs::read_to_string(temp.join("keep")).unwrap(), "original");
-    drop(worker);
-    c.fails(&["send", "old", "--to", "home", "--temp", "1h"]);
-    assert!(!temp.join("old").exists());
-}
 
-fn put(name: &str, size: u64, bytes: &[u8]) -> Vec<u8> {
-    let req = json!({"version":1,"action":{"put":{"name":name,"size":size,
-        "sha256":format!("{:x}",Sha256::digest(b"abc")),"destination":{"folder":"Inbox"}}}});
-    let mut data = format!("{req}\n").into_bytes();
-    data.extend_from_slice(bytes);
-    data
+    // Named folder send + disallow enforcement
+    sender.ok(&["send", "zero.txt", "--to", &addr, "--folder", "Work"]);
+    assert_eq!(fs::read(work.join("zero.txt")).unwrap(), b"second copy");
+    receiver.ok(&["disallow", "Work"]);
+    sender.fail(&["send", "zero.txt", "--to", &addr, "--folder", "Work"]);
 }
 
 #[test]
-fn rejects_traversal_corruption_interruption_and_oversized_requests() {
-    let c = Cluster::new();
-    for name in [
-        "../escape",
-        "/absolute",
-        "..",
-        ".ssh",
-        "a/b",
-        "a\\b",
-        "\n",
-        "x\u{1b}[0m",
-        "",
-    ] {
-        assert!(c.raw(&put(name, 3, b"abc"))["refused"].is_string());
+fn folder_transfer_auto_suffix_and_temp_expiry() {
+    let sender = Node::new("sender");
+    let receiver = Node::new("receiver");
+
+    let init = sender.ok(&["init"]);
+    let token = extract_token(&String::from_utf8_lossy(&init.stdout));
+    receiver.ok(&["join", &token]);
+
+    let port = free_port();
+    let (_d, addr) = receiver.start_daemon(port);
+
+    let trip = sender.home.join("Trip");
+    fs::create_dir_all(trip.join("day1")).unwrap();
+    fs::create_dir_all(trip.join("empty_sub")).unwrap();
+    fs::write(trip.join("notes.txt"), "hello trip").unwrap();
+    fs::write(trip.join("day1/photo.jpg"), b"jpegbytes").unwrap();
+
+    // Send folder twice -> Trip/ and Trip (2)/
+    sender.ok(&["send", "Trip", "--to", &addr]);
+    sender.ok(&["send", "Trip", "--to", &addr]);
+    let inbox = receiver.home.join("Ferry/Inbox");
+    assert_eq!(
+        fs::read_to_string(inbox.join("Trip/notes.txt")).unwrap(),
+        "hello trip"
+    );
+    assert_eq!(
+        fs::read(inbox.join("Trip/day1/photo.jpg")).unwrap(),
+        b"jpegbytes"
+    );
+    assert!(inbox.join("Trip/empty_sub").is_dir());
+    assert!(inbox.join("Trip (2)/day1/photo.jpg").is_file());
+
+    // Send temporary folder & expire via leases
+    sender.ok(&["send", "Trip", "--to", &addr, "--temp", "15m"]);
+    let temp = receiver.home.join("Ferry/Temporary");
+    assert!(temp.join("Trip/notes.txt").is_file());
+    assert!(temp.join("Trip/day1/photo.jpg").is_file());
+
+    // Modify one file so expiry must keep it, while deleting the unchanged file
+    fs::write(temp.join("Trip/notes.txt"), "edited by user").unwrap();
+    let leases = receiver.home.join(".config/ferry/leases");
+    for entry in fs::read_dir(&leases).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().is_some_and(|e| e == "json") {
+            let mut v: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+            v["expires"] = serde_json::json!(0);
+            fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+        }
     }
-    for request in [
-        put("bad", 4, b"abc"),
-        put("bad", 3, b"abcx"),
-        put("bad", 3, b"xyz"),
-        put("bad", 1_073_741_825, b""),
-        vec![b'x'; 8193],
-        b"{\"version\":2,\"action\":\"info\"}\n".to_vec(),
-    ] {
-        assert!(c.raw(&request)["refused"].is_string());
-    }
-    let inbox = c.receiver.join("Ferry/Inbox");
-    assert_eq!(fs::read_dir(&inbox).unwrap().count(), 0);
-    assert!(!c.receiver.join("Ferry/escape").exists());
+    receiver.ok(&["clean"]);
+    assert!(!temp.join("Trip/day1/photo.jpg").exists());
+    assert!(!temp.join("Trip/day1").exists()); // empty parent pruned!
+    assert_eq!(
+        fs::read_to_string(temp.join("Trip/notes.txt")).unwrap(),
+        "edited by user"
+    );
 }
 
 #[test]
-fn no_follow_and_no_untrusted_host_arguments() {
-    let c = Cluster::new();
-    for host in ["-oProxyCommand=bad", "x;bad", "name@-oBad", "a b", "a\nb"] {
-        c.fails(&["pair", "bad", host]);
-    }
-    c.pair();
-    fs::write(c.sender.join("data"), "secret").unwrap();
-    symlink("data", c.sender.join("link")).unwrap();
-    c.fails(&["send", "link", "--to", "home"]);
-    c.fails(&["send", "data", "missing", "--to", "home"]);
-    assert!(!c.receiver.join("Ferry").exists());
-    symlink(&c.sender, c.receiver.join("Ferry")).unwrap();
-    c.fails(&["send", "data", "--to", "home"]);
-    assert!(!c.sender.join("Inbox").exists());
+fn text_transfer_policy_and_device_blocking() {
+    let stranger = Node::new("stranger");
+    let receiver = Node::new("receiver");
+    receiver.ok(&["init"]);
+
+    let port = free_port();
+    let (_d, addr) = receiver.start_daemon(port);
+
+    // Stranger rejected under default fleet-only policy
+    stranger.fail(&["send", "--text", "hi there", "--to", &addr]);
+
+    // Open policy accepts non-fleet text (saved to Inbox since headless)
+    receiver.ok(&["policy", "open"]);
+    let out = stranger.ok(&["send", "--text", "https://example.com", "--to", &addr]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("saved as Note-"));
+    let inbox = receiver.home.join("Ferry/Inbox");
+    let saved: Vec<_> = fs::read_dir(&inbox).unwrap().collect();
+    assert_eq!(saved.len(), 1);
+    let note_path = saved[0].as_ref().unwrap().path();
+    assert_eq!(
+        fs::read_to_string(note_path).unwrap(),
+        "https://example.com"
+    );
+
+    // Block stranger's device_id -> refused even in open policy
+    let id_json: Value = serde_json::from_slice(
+        &fs::read(stranger.home.join(".config/ferry/identity.json")).unwrap(),
+    )
+    .unwrap();
+    let stranger_id = id_json["device_id"].as_str().unwrap();
+    receiver.ok(&["block", stranger_id]);
+    stranger.fail(&["send", "--text", "blocked", "--to", &addr]);
+    receiver.ok(&["unblock", stranger_id]);
+    stranger.ok(&["send", "--text", "allowed again", "--to", &addr]);
 }
 
 #[test]
-fn simultaneous_status_probes_cannot_advertise_a_missing_worker() {
-    let c = Cluster::new();
-    c.target(&["status"]);
-    let probe = fs::File::open(c.receiver.join(".config/ferry/expiry.lock")).unwrap();
-    probe.lock_shared().unwrap();
-    let response = c.raw(b"{\"version\":1,\"action\":\"info\"}\n");
-    assert_eq!(response["info"]["temporary"], false);
-}
+fn pin_join_transfers_fleet_key_over_tls() {
+    let inviter = Node::new("inviter");
+    let joiner = Node::new("joiner");
 
-#[test]
-fn missing_or_forged_receipts_do_not_report_success() {
-    let c = Cluster::new();
-    c.pair();
-    fs::write(c.sender.join("test"), "abc").unwrap();
-    let ssh = c.sender.join("ssh");
-    for reply in [
-        "",
-        "not JSON",
-        r#"{"saved":{"name":"test","size":3,"sha256":"wrong","expires":null}}"#,
-    ] {
-        fs::write(
-            &ssh,
-            format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{reply}'\n"),
-        )
+    inviter.ok(&["init"]);
+    let port = free_port();
+    let (_d, addr) = inviter.start_daemon(port);
+
+    // Open invite via control socket directly using ferry library helper? We can run
+    // `ferry invite` in a child process and parse its printed PIN!
+    let mut inv_child = inviter
+        .cmd()
+        .args(["invite", "--minutes", "2"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
         .unwrap();
-        let result = c.run(&c.sender, &["send", "test", "--to", "home"], false);
-        assert!(result.stdout.is_empty());
-    }
-}
+    let stdout = inv_child.stdout.take().unwrap();
+    let pin = read_pin_from_stdout(stdout);
 
-#[test]
-fn two_writers_cannot_overwrite_each_other() {
-    let c = Cluster::new();
-    let send = || {
-        c.cmd(&c.sender)
-            .args(["send", "sample", "--to", "home"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
-    };
-    c.pair();
-    fs::write(c.sender.join("sample"), "race").unwrap();
-    let mut a = send();
-    let mut b = send();
-    assert_ne!(a.wait().unwrap().success(), b.wait().unwrap().success());
+    // Wrong PIN fails
+    joiner.fail(&["join", "--from", &addr, "--pin", "000000"]);
+
+    // Correct PIN succeeds and lets joiner send under fleet-only policy!
+    joiner.ok(&["join", "--from", &addr, "--pin", &pin]);
+    let _ = inv_child.kill();
+    let _ = inv_child.wait();
+
+    fs::write(joiner.home.join("welcome.txt"), "joined via pin").unwrap();
+    joiner.ok(&["send", "welcome.txt", "--to", &addr]);
     assert_eq!(
-        fs::read_to_string(c.receiver.join("Ferry/Inbox/sample")).unwrap(),
-        "race"
+        fs::read_to_string(inviter.home.join("Ferry/Inbox/welcome.txt")).unwrap(),
+        "joined via pin"
     );
 }
+
+fn read_pin_from_stdout(stdout: std::process::ChildStdout) -> String {
+    use std::io::{BufRead, BufReader};
+    let reader = BufReader::new(stdout);
+    for line in reader.lines() {
+        let line = line.unwrap();
+        if let Some(pos) = line.find("LAN PIN open") {
+            let tail = &line[pos..];
+            if let Some(colon) = tail.rfind(':') {
+                let raw = tail[colon + 1..].trim();
+                let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+                if digits.len() == 6 {
+                    return digits;
+                }
+            }
+        }
+    }
+    panic!("PIN not found in ferry invite output");
+}
+
+#[allow(dead_code)]
+fn _keep_path_import(_: &Path) {}

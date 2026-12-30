@@ -1,18 +1,17 @@
 // Only remove a file we registered and can still identify. A sweep never walks
 // the contents of the user's folders, even after an unclean shutdown.
 use crate::{
-    model::{home, lock_file, private_dir, state},
-    wire::valid_filename,
+    crypto::random_hex,
+    model::{home, lock_file, private_dir, state, valid_rel_path},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, Metadata, TryLockError},
     io::ErrorKind,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
 
@@ -30,8 +29,8 @@ pub fn directory() -> Result<PathBuf> {
 
 pub fn active() -> Result<bool> {
     let lock = lock_file("expiry.lock")?;
-    // Health checks must never see one another as a running worker.
-    // Only the worker takes the exclusive lock.
+    // Health checks must never see one another as a running daemon.
+    // Only the daemon takes the exclusive lock.
     match lock.try_lock_shared() {
         Ok(()) => Ok(false),
         Err(TryLockError::WouldBlock) => Ok(true),
@@ -42,7 +41,8 @@ pub fn active() -> Result<bool> {
 #[derive(Serialize, Deserialize)]
 struct Lease {
     expires: u64,
-    name: String,
+    #[serde(alias = "name")]
+    rel_path: String,
     dev: u64,
     ino: u64,
     modified: (i64, i64),
@@ -59,10 +59,11 @@ impl Lease {
     }
 }
 
-pub fn register(name: &str, file: &File, expires: u64) -> Result<PathBuf> {
+pub fn register(rel_path: &str, file: &File, expires: u64) -> Result<PathBuf> {
+    valid_rel_path(rel_path)?;
     let meta = file.metadata()?;
     let lease = Lease {
-        name: name.into(),
+        rel_path: rel_path.into(),
         expires,
         dev: meta.dev(),
         ino: meta.ino(),
@@ -74,10 +75,22 @@ pub fn register(name: &str, file: &File, expires: u64) -> Result<PathBuf> {
     let record = NamedTempFile::new_in(&leases)?;
     serde_json::to_writer(&record, &lease)?;
     record.as_file().sync_all()?;
-    let path = record.path().with_extension("json");
+    let path = leases.join(format!("lease-{}.json", random_hex(8)));
     record.persist_noclobber(&path)?;
     File::open(leases)?.sync_all()?;
     Ok(path)
+}
+
+fn prune_empty_parents(temp_root: &Path, mut dir: Option<&Path>) {
+    while let Some(d) = dir {
+        if d == temp_root {
+            break;
+        }
+        if fs::remove_dir(d).is_err() {
+            break;
+        }
+        dir = d.parent();
+    }
 }
 
 fn expire(record: &Path, now: u64) -> Result<()> {
@@ -89,11 +102,15 @@ fn expire(record: &Path, now: u64) -> Result<()> {
     if lease.expires > now {
         return Ok(());
     }
-    valid_filename(&lease.name)?;
-    let path = directory()?.join(&lease.name);
+    let rel = valid_rel_path(&lease.rel_path)?;
+    let temp_root = directory()?;
+    let path = temp_root.join(&rel);
     match path.symlink_metadata() {
-        Ok(meta) if lease.matches(&meta) => fs::remove_file(&path)?,
-        Ok(_) => eprintln!("Kept modified or replaced file {}", lease.name),
+        Ok(meta) if lease.matches(&meta) => {
+            fs::remove_file(&path)?;
+            prune_empty_parents(&temp_root, path.parent());
+        }
+        Ok(_) => eprintln!("Kept modified or replaced file {}", lease.rel_path),
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
@@ -124,16 +141,4 @@ pub fn sweep(now: u64) -> Result<()> {
         "{errors} expiry record(s) could not be processed"
     );
     Ok(())
-}
-
-pub fn run() -> Result<()> {
-    let lock = lock_file("expiry.lock")?;
-    lock.try_lock()
-        .context("Expiry worker is already running or unavailable")?;
-    loop {
-        if let Err(e) = sweep(now()?) {
-            eprintln!("ferry: {e:#}");
-        }
-        thread::sleep(Duration::from_secs(30));
-    }
 }

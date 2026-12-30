@@ -1,32 +1,38 @@
-mod expiry;
-mod model;
-mod picker;
-mod receiver;
-mod transport;
-mod wire;
-
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
-use model::{Config, Destination, INBOX, Lifetime, MAX_FOLDERS};
+use ferry::{
+    client::{self, ClientConn, prepare_paths},
+    crypto::{FleetKey, Identity, normalize_pin},
+    desktop,
+    discovery::{DiscoveredPeer, ReachVia, discover_peers, probe_one},
+    doctor, expiry,
+    model::{
+        Config, DEFAULT_PORT, Destination, INBOX, Lifetime, MAX_FOLDERS, MAX_TEXT_BYTES, Policy,
+    },
+    picker,
+    protocol::{ControlRequest, ControlResponse},
+    server::{self, DaemonOptions},
+};
 use std::{
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Read, Write},
+    net::{SocketAddr, ToSocketAddrs},
     path::PathBuf,
     process::ExitCode,
+    time::Duration,
 };
-use transport::Source;
 
 #[derive(Parser)]
 #[command(
     version,
     about,
-    after_help = "First time? Install Ferry on both computers, then run 'ferry pair home user@host'."
+    after_help = "First time? Run 'ferry init' on one device and 'ferry join' on your others."
 )]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 struct Choice {
     /// A folder name approved by the receiver.
     #[arg(long, conflicts_with = "temp")]
@@ -35,6 +41,7 @@ struct Choice {
     #[arg(long)]
     temp: Option<Lifetime>,
 }
+
 impl Choice {
     fn resolve(self) -> Option<Destination> {
         self.folder
@@ -45,117 +52,583 @@ impl Choice {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Check a trusted SSH connection and save a destination. Repeat to refresh.
-    Pair {
-        name: String,
-        host: String,
-        #[command(flatten)]
-        default: Choice,
-    },
-    /// List saved devices. Add --check to contact them.
-    Devices {
+    /// Create a new personal Ferry fleet and show its QR code & join token.
+    Init {
+        /// Optional display name for this device.
         #[arg(long)]
-        check: bool,
+        name: Option<String>,
+        /// Optional TCP port for the Ferry daemon (default 7337).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Replace an existing Fleet Key (rotates fleet membership).
+        #[arg(long)]
+        rotate: bool,
     },
-    /// Remove a sender shortcut. SSH access is managed independently.
-    Forget { name: String },
+    /// Show your fleet QR/token and open a temporary 6-digit LAN PIN window.
+    Invite {
+        /// How long the 6-digit LAN PIN stays open, in minutes (1–30).
+        #[arg(long, default_value_t = 5)]
+        minutes: u64,
+        /// Show QR/token only without waiting for a LAN PIN join.
+        #[arg(long)]
+        token_only: bool,
+    },
+    /// Join an existing Ferry fleet via token or 6-digit LAN PIN.
+    Join {
+        /// Optional ferry://join?v=2&k=... token. Omit to join over LAN with a 6-digit PIN.
+        token: Option<String>,
+        /// 6-digit PIN displayed by 'ferry invite' on another device.
+        #[arg(long)]
+        pin: Option<String>,
+        /// Optional host[:port] of the inviting device (skips LAN discovery).
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// Discover and list online Ferry devices on LAN and Tailscale.
+    Devices {
+        /// Include non-fleet devices visible on LAN/Tailscale.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Send files, a folder, text (--text), or stdin (-). Omit --to to open the picker.
+    Send {
+        /// File path(s), a single directory, or '-' for stdin text.
+        paths: Vec<PathBuf>,
+        /// Target device name, device ID prefix, or host[:port].
+        #[arg(long)]
+        to: Option<String>,
+        /// Send a text snippet or URL instead of files.
+        #[arg(long)]
+        text: Option<String>,
+        /// Also save received text as a file in Inbox/Temporary (in addition to clipboard).
+        #[arg(long)]
+        save: bool,
+        #[command(flatten)]
+        choice: Choice,
+        /// Validate input and target without sending data.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Send the current system clipboard to another device.
+    Clip {
+        /// Target device name, device ID prefix, or host[:port].
+        #[arg(long)]
+        to: Option<String>,
+        /// Also save received text as a file in Inbox/Temporary.
+        #[arg(long)]
+        save: bool,
+        #[command(flatten)]
+        choice: Choice,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Allow an existing local directory to receive files by name.
     Allow { name: String, directory: PathBuf },
     /// Stop accepting a named destination on this receiver.
     Disallow { name: String },
-    /// Show this computer's receive folders and expiry status.
-    Status,
-    /// Send regular files. Omit --to to open the picker.
-    Send {
-        #[arg(required = true)]
-        files: Vec<PathBuf>,
-        #[arg(long)]
-        to: Option<String>,
+    /// View or set receive policy (fleet-only, open, ask).
+    Policy { mode: Option<Policy> },
+    /// Set your default destination when sending to a specific device.
+    SetDefault {
+        device: String,
         #[command(flatten)]
         choice: Choice,
-        /// Check local input and saved destinations without contacting the receiver.
-        #[arg(long)]
-        dry_run: bool,
     },
+    /// Rename this device's advertised display name.
+    Rename { name: String },
+    /// Block a device ID from sending to this computer.
+    Block { device_id: String },
+    /// Unblock a previously blocked device ID.
+    Unblock { device_id: String },
+    /// Show this computer's identity, daemon status, folders, and policy.
+    Status,
+    /// Run network, mDNS, Tailscale, and daemon diagnostics.
+    Doctor,
     /// Process expired temporary files once.
     Clean,
-    /// Run the local expiry worker in the foreground.
-    Maintain,
-    #[command(hide = true)]
-    Receive,
+    /// Run the Ferry daemon (TLS receiver, mDNS advertiser, expiry sweeper) in the foreground.
+    Daemon {
+        /// Override listening port (default from config, 7337).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Bind address (default 0.0.0.0).
+        #[arg(long, default_value = "0.0.0.0")]
+        bind: String,
+        /// Disable mDNS advertising (useful for isolated tests).
+        #[arg(long)]
+        no_mdns: bool,
+    },
 }
 
-fn run(command: Option<Command>) -> Result<()> {
-    match command.unwrap_or(Command::Devices { check: false }) {
-        Command::Pair {
-            name,
-            host,
-            default,
-        } => {
-            let default = default.resolve().unwrap_or_default();
-            let device = transport::pair(&name, &host, default)?;
-            Config::edit(|cfg| {
-                if let Some(existing) = cfg.devices.iter_mut().find(|d| d.name == name) {
-                    ensure!(
-                        existing.host == host,
-                        "{name} is paired to another host. Run 'ferry forget {name}' first."
-                    );
-                    *existing = device;
-                } else {
-                    cfg.devices.push(device);
+async fn resolve_target(
+    to: &str,
+    identity: &Identity,
+    cfg: &Config,
+    peers: &[DiscoveredPeer],
+) -> Result<DiscoveredPeer> {
+    let lower = to.to_lowercase();
+    let matches: Vec<&DiscoveredPeer> = peers
+        .iter()
+        .filter(|p| {
+            p.online
+                && (p.name.to_lowercase() == lower
+                    || p.device_id.starts_with(&lower)
+                    || p.addr.ip().to_string() == to)
+        })
+        .collect();
+    if matches.len() == 1 {
+        return Ok(matches[0].clone());
+    }
+    if matches.len() > 1 {
+        bail!(
+            "Multiple online devices match '{to}'. Use a device ID prefix or explicit host:port."
+        );
+    }
+
+    // Fallback: direct host[:port] resolution
+    let host_port = if to.contains(':') {
+        to.to_owned()
+    } else {
+        format!("{to}:{DEFAULT_PORT}")
+    };
+    let addr: SocketAddr = host_port
+        .to_socket_addrs()
+        .with_context(|| {
+            format!("Unknown device '{to}'. Run 'ferry devices' to see online peers.")
+        })?
+        .find(|a| a.is_ipv4())
+        .or_else(|| host_port.to_socket_addrs().ok()?.next())
+        .with_context(|| format!("Could not resolve '{to}'"))?;
+    let fk = cfg
+        .fleet_key
+        .as_deref()
+        .and_then(|h| FleetKey::from_hex(h).ok());
+    let (info, verified) = probe_one(addr, &identity.device_id, fk)
+        .await
+        .with_context(|| format!("Could not reach Ferry daemon at {addr}"))?;
+    let default_dest = cfg.default_for(&info.device_id, &info.name);
+    Ok(DiscoveredPeer {
+        device_id: info.device_id,
+        name: info.name,
+        platform: info.platform,
+        addr,
+        via: if ferry::discovery::is_tailscale_ip(addr.ip()) {
+            ReachVia::Tailscale
+        } else {
+            ReachVia::Lan
+        },
+        fleet_verified: verified,
+        inviting: info.inviting,
+        online: true,
+        folders: info.folders,
+        temporary: info.temporary,
+        default_dest,
+    })
+}
+
+async fn notify_daemon_reload() {
+    let _ = server::send_control(ControlRequest::Reload).await;
+}
+
+async fn run_send_text(
+    text: String,
+    to: Option<String>,
+    save: bool,
+    choice: Choice,
+    dry_run: bool,
+) -> Result<()> {
+    ensure!(!text.is_empty(), "Nothing to send (empty text)");
+    ensure!(text.len() <= MAX_TEXT_BYTES, "Text exceeds the 1 MiB limit");
+    let identity = Identity::load_or_create()?;
+    let cfg = Config::read()?;
+    let peers = discover_peers(&identity, &cfg, Duration::from_millis(650), false).await?;
+    let choice = choice.resolve();
+
+    let (peer, dest) = select_peer_and_dest(
+        to,
+        choice,
+        &identity,
+        &cfg,
+        &peers,
+        &format!("Text ({} bytes)", text.len()),
+        dry_run,
+    )
+    .await?;
+    let Some(peer) = peer else {
+        return Ok(());
+    };
+
+    if dry_run {
+        println!(
+            "Dry run · text ({} bytes) → {} ({}) · {}",
+            text.len(),
+            peer.name,
+            peer.via.label(),
+            dest.label()
+        );
+        return Ok(());
+    }
+
+    let fk = cfg
+        .fleet_key
+        .as_deref()
+        .and_then(|h| FleetKey::from_hex(h).ok());
+    let mut conn = ClientConn::connect(
+        peer.addr,
+        identity.device_id.clone(),
+        fk,
+        Duration::from_secs(5),
+    )
+    .await?;
+    let (clipboard, saved_as) = conn.send_text(&cfg.name, text, dest, save).await?;
+    match (clipboard, saved_as) {
+        (true, Some(file)) => println!(
+            "Sent text → {} · copied to clipboard & saved as {file}",
+            peer.name
+        ),
+        (true, None) => println!("Sent text → {} · copied to clipboard", peer.name),
+        (false, Some(file)) => println!("Sent text → {} · saved as {file}", peer.name),
+        (false, None) => println!("Sent text → {}", peer.name),
+    }
+    Ok(())
+}
+
+async fn select_peer_and_dest(
+    to: Option<String>,
+    choice: Option<Destination>,
+    identity: &Identity,
+    cfg: &Config,
+    peers: &[DiscoveredPeer],
+    label: &str,
+    dry_run: bool,
+) -> Result<(Option<DiscoveredPeer>, Destination)> {
+    if let Some(target) = to {
+        let peer = resolve_target(&target, identity, cfg, peers).await?;
+        let dest = choice.unwrap_or_else(|| peer.default_dest.clone());
+        return Ok((Some(peer), dest));
+    }
+    ensure!(
+        choice.is_none(),
+        "Use --to with --folder or --temp, or pick options with → in the picker"
+    );
+    ensure!(
+        io::stdin().is_terminal() && io::stdout().is_terminal(),
+        "Use --to outside an interactive terminal"
+    );
+    let selectable: Vec<DiscoveredPeer> = peers
+        .iter()
+        .filter(|p| p.online && (p.fleet_verified || cfg.fleet_key.is_none()))
+        .cloned()
+        .collect();
+    let pool = if selectable.is_empty() {
+        peers.iter().filter(|p| p.online).cloned().collect()
+    } else {
+        selectable
+    };
+    ensure!(
+        !pool.is_empty(),
+        "No online Ferry devices discovered. Run 'ferry doctor' to check connectivity."
+    );
+    let Some((idx, dest)) = picker::run(&pool, label, dry_run)? else {
+        return Ok((None, Destination::default()));
+    };
+    Ok((Some(pool[idx].clone()), dest))
+}
+
+async fn run(command: Option<Command>) -> Result<()> {
+    match command.unwrap_or(Command::Devices { all: false }) {
+        Command::Init { name, port, rotate } => {
+            let identity = Identity::load_or_create()?;
+            let current = Config::read()?;
+            if current.fleet_key.is_some() && !rotate {
+                let fk = FleetKey::from_hex(current.fleet_key.as_deref().unwrap())?;
+                println!(
+                    "Already in fleet {}. Pass --rotate to generate a new Fleet Key.",
+                    &fk.fleet_id()[..12]
+                );
+                println!("\n{}\n", fk.render_qr()?);
+                println!("Join token:\n  {}", fk.to_token());
+                return Ok(());
+            }
+            let fk = FleetKey::generate();
+            let cfg = Config::edit(|c| {
+                if let Some(n) = name {
+                    c.name = n;
                 }
+                if let Some(p) = port {
+                    c.port = p;
+                }
+                c.fleet_key = Some(fk.to_hex());
                 Ok(())
             })?;
-            println!("Paired {name} · {host}");
+            notify_daemon_reload().await;
+            println!(
+                "Initialized Ferry fleet {} on {} (device {})",
+                &fk.fleet_id()[..12],
+                cfg.name,
+                &identity.device_id[..12]
+            );
+            println!("\n{}\n", fk.render_qr()?);
+            println!("On another device, run:");
+            println!("  ferry join '{}'", fk.to_token());
+            println!(
+                "Or run 'ferry invite' here to join another device on LAN with a 6-digit PIN."
+            );
         }
-        Command::Devices { check } => {
+        Command::Invite {
+            minutes,
+            token_only,
+        } => {
             let cfg = Config::read()?;
-            if cfg.devices.is_empty() {
-                println!("No paired devices. Run 'ferry pair home user@host' to add one.");
+            let fk_hex = cfg
+                .fleet_key
+                .as_deref()
+                .context("Not in a fleet yet. Run 'ferry init' first.")?;
+            let fk = FleetKey::from_hex(fk_hex)?;
+            println!("{}\n", fk.render_qr()?);
+            println!("Join token:\n  {}\n", fk.to_token());
+            if token_only {
+                return Ok(());
             }
-            let mut failed = false;
-            for d in cfg.devices {
-                let status = if check {
-                    match transport::pair(&d.name, &d.host, d.default.clone()) {
-                        Ok(live) if live.folders == d.folders && live.temporary == d.temporary => {
-                            " · ready"
+            let ttl_secs = minutes.clamp(1, 30) * 60;
+            match server::send_control(ControlRequest::OpenInvite { ttl_secs }).await {
+                Ok(ControlResponse::InviteOpened { pin, port, .. }) => {
+                    println!(
+                        "LAN PIN open for {minutes} min on port {port}:  {}-{}",
+                        &pin[..3],
+                        &pin[3..]
+                    );
+                    println!("On the new device, run:  ferry join");
+                    println!("Press Ctrl-C to close early.");
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            let _ = server::send_control(ControlRequest::CloseInvite).await;
+                            println!("\nInvite closed.");
                         }
-                        Ok(_) => " · options changed, pair again",
-                        Err(e) => {
-                            failed = true;
-                            eprintln!("{}: {e:#}", d.name);
-                            " · unavailable"
+                        _ = tokio::time::sleep(Duration::from_secs(ttl_secs)) => {
+                            let _ = server::send_control(ControlRequest::CloseInvite).await;
+                            println!("\nInvite expired.");
                         }
                     }
-                } else {
-                    ""
-                };
-                println!(
-                    "{} · {} · default {} · {}{}{}",
-                    d.name,
-                    d.host,
-                    d.default.label(),
-                    d.folders.join(", "),
-                    if d.temporary { " + temporary" } else { "" },
-                    status
-                );
+                }
+                Ok(ControlResponse::Error { message }) => bail!("{message}"),
+                _ => {
+                    println!(
+                        "Note: Ferry daemon is not running locally, so LAN PIN join is unavailable."
+                    );
+                    println!(
+                        "Start the daemon ('ferry daemon') or paste the join token above on the new device."
+                    );
+                }
             }
-            ensure!(!failed, "One or more devices are unavailable");
         }
-        Command::Forget { name } => {
-            Config::edit(|cfg| {
-                let i = cfg
-                    .devices
-                    .iter()
-                    .position(|d| d.name == name)
-                    .context("Unknown device")?;
-                cfg.devices.remove(i);
+        Command::Join { token, pin, from } => {
+            let identity = Identity::load_or_create()?;
+            let cfg = Config::read()?;
+            let fk = if let Some(tok) = token {
+                FleetKey::from_token(&tok)?
+            } else {
+                let target_addr: SocketAddr = if let Some(host) = from {
+                    let hp = if host.contains(':') {
+                        host
+                    } else {
+                        format!("{host}:{DEFAULT_PORT}")
+                    };
+                    hp.to_socket_addrs()?
+                        .find(|a| a.is_ipv4())
+                        .or_else(|| hp.to_socket_addrs().ok()?.next())
+                        .context("Could not resolve --from host")?
+                } else {
+                    eprintln!("Searching LAN & Tailscale for an inviting Ferry device...");
+                    let peers =
+                        discover_peers(&identity, &cfg, Duration::from_millis(1000), false).await?;
+                    let inviting: Vec<_> = peers.into_iter().filter(|p| p.inviting).collect();
+                    ensure!(
+                        !inviting.is_empty(),
+                        "No inviting device found. Run 'ferry invite' on an existing fleet device, or pass a join token."
+                    );
+                    let chosen = &inviting[0];
+                    println!(
+                        "Found inviting device: {} ({} · {})",
+                        chosen.name,
+                        chosen.via.label(),
+                        chosen.addr
+                    );
+                    chosen.addr
+                };
+                let pin_str = if let Some(p) = pin {
+                    normalize_pin(&p)?
+                } else {
+                    eprint!("Enter 6-digit PIN: ");
+                    io::stderr().flush()?;
+                    let mut line = String::new();
+                    io::stdin().read_line(&mut line)?;
+                    normalize_pin(&line)?
+                };
+                let mut conn = ClientConn::connect(
+                    target_addr,
+                    identity.device_id.clone(),
+                    None,
+                    Duration::from_secs(5),
+                )
+                .await?;
+                conn.join_via_pin(&identity, &cfg.name, &pin_str).await?
+            };
+            Config::edit(|c| {
+                c.fleet_key = Some(fk.to_hex());
                 Ok(())
             })?;
-            println!("Removed {name} from this sender");
+            notify_daemon_reload().await;
+            println!(
+                "Joined Ferry fleet {} on {}",
+                &fk.fleet_id()[..12],
+                cfg.name
+            );
+        }
+        Command::Devices { all } => {
+            let identity = Identity::load_or_create()?;
+            let cfg = Config::read()?;
+            let peers = discover_peers(&identity, &cfg, Duration::from_millis(750), true).await?;
+            let shown: Vec<_> = peers
+                .into_iter()
+                .filter(|p| all || p.fleet_verified || cfg.fleet_key.is_none())
+                .collect();
+            if shown.is_empty() {
+                if cfg.fleet_key.is_none() {
+                    println!(
+                        "No devices found. Run 'ferry init' or 'ferry join' to set up your fleet."
+                    );
+                } else {
+                    println!(
+                        "No fleet devices discovered. Run 'ferry doctor' to check connectivity."
+                    );
+                }
+                return Ok(());
+            }
+            for p in shown {
+                let badge = if !p.online {
+                    "offline".to_owned()
+                } else {
+                    format!("online · {} ({})", p.via.label(), p.addr.ip())
+                };
+                let trust = if p.fleet_verified { "●" } else { "○" };
+                println!(
+                    "{trust} {} [{}] · default {} · {}{} · {}",
+                    p.name,
+                    p.platform,
+                    p.default_dest.label(),
+                    p.folders.join(", "),
+                    if p.temporary { " + temporary" } else { "" },
+                    badge
+                );
+            }
+        }
+        Command::Send {
+            paths,
+            to,
+            text,
+            save,
+            choice,
+            dry_run,
+        } => {
+            if let Some(txt) = text {
+                ensure!(paths.is_empty(), "Pass either paths or --text, not both");
+                return run_send_text(txt, to, save, choice, dry_run).await;
+            }
+            if paths.len() == 1 && paths[0].as_os_str() == "-" {
+                let mut buf = String::new();
+                io::stdin().read_to_string(&mut buf)?;
+                return run_send_text(buf, to, save, choice, dry_run).await;
+            }
+            ensure!(
+                !paths.is_empty(),
+                "Provide file(s), a folder, '--text ...', or '-' for stdin"
+            );
+            let payload = prepare_paths(&paths)?;
+            let identity = Identity::load_or_create()?;
+            let cfg = Config::read()?;
+            let peers = discover_peers(&identity, &cfg, Duration::from_millis(650), false).await?;
+            let (peer, dest) = select_peer_and_dest(
+                to,
+                choice.resolve(),
+                &identity,
+                &cfg,
+                &peers,
+                &payload.summary_label,
+                dry_run,
+            )
+            .await?;
+            let Some(peer) = peer else {
+                return Ok(());
+            };
+            ensure!(
+                peer.options().contains(&dest),
+                "Destination '{}' is not enabled on {}",
+                dest.label(),
+                peer.name
+            );
+            if dry_run {
+                println!(
+                    "Dry run · {} → {} ({}) · {}",
+                    payload.summary_label,
+                    peer.name,
+                    peer.via.label(),
+                    dest.label()
+                );
+                return Ok(());
+            }
+            eprintln!(
+                "Sending {} → {} ({}) · {}",
+                payload.summary_label,
+                peer.name,
+                peer.via.label(),
+                dest.label()
+            );
+            let fk = cfg
+                .fleet_key
+                .as_deref()
+                .and_then(|h| FleetKey::from_hex(h).ok());
+            let mut conn = ClientConn::connect(
+                peer.addr,
+                identity.device_id.clone(),
+                fk,
+                Duration::from_secs(7),
+            )
+            .await?;
+            let total_bytes = payload.total_bytes;
+            let saved = conn
+                .send_payload(&cfg.name, payload, dest.clone(), true)
+                .await?;
+            if saved.len() == 1 {
+                let item = &saved[0];
+                println!(
+                    "Sent {} → {} · {} · {} · SHA-256 verified",
+                    item.saved_as,
+                    peer.name,
+                    dest.label(),
+                    client::human_bytes(item.size)
+                );
+            } else {
+                println!(
+                    "Sent {} files ({}) → {} · {} · SHA-256 verified",
+                    saved.len(),
+                    client::human_bytes(total_bytes),
+                    peer.name,
+                    dest.label()
+                );
+            }
+        }
+        Command::Clip {
+            to,
+            save,
+            choice,
+            dry_run,
+        } => {
+            let text = desktop::read_clipboard()?;
+            run_send_text(text, to, save, choice, dry_run).await?;
         }
         Command::Allow { name, directory } => {
-            model::alias(&name)?;
+            ferry::model::alias(&name)?;
             ensure!(name != INBOX, "Inbox is reserved");
             let dir = directory.canonicalize()?;
             ensure!(
@@ -182,105 +655,122 @@ fn run(command: Option<Command>) -> Result<()> {
             })?;
             println!("Removed folder {name}. Existing files are unchanged.");
         }
+        Command::Policy { mode } => {
+            if let Some(p) = mode {
+                Config::edit(|cfg| {
+                    cfg.policy = p;
+                    Ok(())
+                })?;
+                println!("Receive policy set to {}", p.label());
+            } else {
+                let cfg = Config::read()?;
+                println!("Receive policy: {}", cfg.policy.label());
+            }
+        }
+        Command::SetDefault { device, choice } => {
+            let dest = choice.resolve().unwrap_or_default();
+            Config::edit(|cfg| {
+                cfg.defaults.insert(device.clone(), dest.clone());
+                Ok(())
+            })?;
+            println!("Default destination for {device} → {}", dest.label());
+        }
+        Command::Rename { name } => {
+            ferry::model::display_name(&name)?;
+            Config::edit(|cfg| {
+                cfg.name = name.trim().to_owned();
+                Ok(())
+            })?;
+            notify_daemon_reload().await;
+            println!("Renamed this device to {}", name.trim());
+        }
+        Command::Block { device_id } => {
+            Config::edit(|cfg| {
+                cfg.blocked_devices.insert(device_id.clone());
+                Ok(())
+            })?;
+            println!("Blocked device {device_id}");
+        }
+        Command::Unblock { device_id } => {
+            Config::edit(|cfg| {
+                ensure!(
+                    cfg.blocked_devices.remove(&device_id),
+                    "Device {device_id} is not blocked"
+                );
+                Ok(())
+            })?;
+            println!("Unblocked device {device_id}");
+        }
         Command::Status => {
-            println!("Inbox → {}", model::home()?.join("Ferry/Inbox").display());
-            for (name, path) in Config::read()?.folders {
+            let identity = Identity::load_or_create()?;
+            let cfg = Config::read()?;
+            let fleet_str = cfg
+                .fleet_key
+                .as_deref()
+                .and_then(|h| FleetKey::from_hex(h).ok())
+                .map(|fk| fk.fleet_id()[..12].to_owned())
+                .unwrap_or_else(|| "none (run 'ferry init' or 'ferry join')".into());
+            let daemon_running = expiry::active()?;
+            println!("Device · {} ({})", cfg.name, &identity.device_id[..12]);
+            println!("Fleet · {fleet_str}");
+            println!(
+                "Daemon · {}",
+                if daemon_running {
+                    format!("running (port {})", cfg.port)
+                } else {
+                    "stopped".into()
+                }
+            );
+            println!("Policy · {}", cfg.policy.label());
+            println!(
+                "Inbox → {}",
+                ferry::model::home()?.join("Ferry/Inbox").display()
+            );
+            for (name, path) in cfg.folders {
                 println!("{name} → {}", path.display());
             }
             println!(
                 "Temporary copies · {}",
-                if expiry::active()? {
+                if daemon_running {
                     "enabled"
                 } else {
                     "disabled"
                 }
             );
         }
-        Command::Send {
-            files,
-            to,
-            choice,
-            dry_run,
-        } => {
-            let devices = Config::read()?.devices;
-            ensure!(
-                !devices.is_empty(),
-                "No devices. Run 'ferry pair home user@host' first."
-            );
-            ensure!(files.len() <= 128, "Select up to 128 files per send");
-            let sources = files
-                .iter()
-                .map(|p| Source::open(p).with_context(|| format!("Cannot send {p:?}")))
-                .collect::<Result<Vec<_>>>()?;
-            let mut names = std::collections::HashSet::new();
-            ensure!(
-                sources.iter().all(|s| names.insert(&s.name)),
-                "Duplicate file names in this batch"
-            );
-            let choice = choice.resolve();
-            let (device, dest) = if let Some(name) = to {
-                let device = devices
-                    .iter()
-                    .find(|d| d.name == name)
-                    .context("Unknown device. Run 'ferry devices'.")?;
-                (device, choice.unwrap_or_else(|| device.default.clone()))
-            } else {
-                ensure!(
-                    choice.is_none(),
-                    "Use --to with --folder or --temp, or select in the picker"
-                );
-                ensure!(
-                    io::stdin().is_terminal() && io::stdout().is_terminal(),
-                    "Use --to outside a terminal"
-                );
-                let label = if sources.len() == 1 {
-                    sources[0].name.clone()
-                } else {
-                    format!("{} + {} more", sources[0].name, sources.len() - 1)
-                };
-                let Some((i, dest)) = picker::run(&devices, &label, dry_run)? else {
-                    return Ok(());
-                };
-                (&devices[i], dest)
-            };
-            ensure!(
-                device.options().contains(&dest),
-                "Destination unavailable. Run 'ferry devices' or pair again to refresh."
-            );
-            for (index, source) in sources.into_iter().enumerate() {
-                if dry_run {
-                    println!(
-                        "Dry run · {} → {} · {}",
-                        source.name,
-                        device.name,
-                        dest.label()
-                    );
-                } else {
-                    eprintln!(
-                        "Sending {} → {} · {}",
-                        source.name,
-                        device.name,
-                        dest.label()
-                    );
-                    source.send(device, dest.clone()).with_context(|| {
-                        format!(
-                            "Stopped at file {} of {}. Nothing queued",
-                            index + 1,
-                            files.len()
-                        )
-                    })?;
-                }
-            }
-        }
-        Command::Receive => receiver::run()?,
+        Command::Doctor => doctor::run().await?,
         Command::Clean => expiry::sweep(expiry::now()?)?,
-        Command::Maintain => expiry::run()?,
+        Command::Daemon {
+            port,
+            bind,
+            no_mdns,
+        } => {
+            let cfg = Config::read()?;
+            let port = port.unwrap_or(cfg.port);
+            let bind_addr: SocketAddr = format!("{bind}:{port}")
+                .parse()
+                .context("Invalid --bind address")?;
+            let running = server::start_daemon(DaemonOptions {
+                bind_addr,
+                enable_mdns: !no_mdns,
+                enable_control_sock: true,
+            })
+            .await?;
+            eprintln!("ferry daemon listening on {}", running.addr);
+            tokio::signal::ctrl_c().await?;
+            let _ = running.shutdown.send(());
+            let _ = running.handle.await;
+        }
     }
     Ok(())
 }
 
-fn main() -> ExitCode {
-    match run(Cli::parse().command) {
+#[tokio::main]
+async fn main() -> ExitCode {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    match run(Cli::parse().command).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("ferry: {e:#}");
