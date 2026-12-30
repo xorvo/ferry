@@ -263,6 +263,37 @@ fn no_follow_and_no_untrusted_host_arguments() {
 }
 
 #[test]
+fn simultaneous_status_probes_cannot_advertise_a_missing_worker() {
+    let c = Cluster::new();
+    c.target(&["status"]);
+    let probe = fs::File::open(c.receiver.join(".config/ferry/expiry.lock")).unwrap();
+    probe.lock_shared().unwrap();
+    let response = c.raw(b"{\"version\":1,\"action\":\"info\"}\n");
+    assert_eq!(response["info"]["temporary"], false);
+}
+
+#[test]
+fn missing_or_forged_receipts_do_not_report_success() {
+    let c = Cluster::new();
+    c.pair();
+    fs::write(c.sender.join("test"), "abc").unwrap();
+    let ssh = c.sender.join("ssh");
+    for reply in [
+        "",
+        "not JSON",
+        r#"{"saved":{"name":"test","size":3,"sha256":"wrong","expires":null}}"#,
+    ] {
+        fs::write(
+            &ssh,
+            format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{reply}'\n"),
+        )
+        .unwrap();
+        let result = c.run(&c.sender, &["send", "test", "--to", "home"], false);
+        assert!(result.stdout.is_empty());
+    }
+}
+
+#[test]
 fn two_writers_cannot_overwrite_each_other() {
     let c = Cluster::new();
     let send = || {

@@ -30,7 +30,9 @@ pub fn directory() -> Result<PathBuf> {
 
 pub fn active() -> Result<bool> {
     let lock = lock_file("expiry.lock")?;
-    match lock.try_lock() {
+    // Health checks must never see one another as a running worker.
+    // Only the worker takes the exclusive lock.
+    match lock.try_lock_shared() {
         Ok(()) => Ok(false),
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(TryLockError::Error(e)) => Err(e.into()),

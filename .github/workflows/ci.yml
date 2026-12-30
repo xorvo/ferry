@@ -30,12 +30,7 @@ jobs:
       - name: Install twice in isolation and smoke test the package
         run: |
           ./scripts/package.sh
-          export HOME="$(mktemp -d)"
-          tar -xzf dist/*.tar.gz -C "$HOME"
-          "$HOME"/ferry-*/install.sh --no-service
-          "$HOME"/ferry-*/install.sh --no-service
-          "$HOME/.local/bin/ferry" status
-          "$HOME/.local/bin/ferry" devices
+          ./scripts/test-install.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ferry-${{ matrix.os }}
