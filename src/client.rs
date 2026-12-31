@@ -12,6 +12,7 @@ use crate::{
         CommitItem, CommitRequest, CommitResponse, ErrorResponse, InfoResponse, ItemUploadResponse,
         JoinFinishRequest, JoinFinishResponse, JoinStartRequest, JoinStartResponse, OfferItem,
         OfferKind, OfferRequest, OfferResponse, PROTOCOL_VERSION, SavedItem,
+        TransferStatusResponse,
     },
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -83,6 +84,17 @@ fn json_body<T: serde::Serialize>(val: &T) -> Result<BoxBody<Bytes, io::Error>> 
     Ok(Full::new(Bytes::from(bytes))
         .map_err(|never| match never {})
         .boxed())
+}
+
+pub struct TextSendResult {
+    pub clipboard: bool,
+    pub saved_as: Option<String>,
+    pub received_fleet_token: Option<String>,
+}
+
+pub struct PayloadSendResult {
+    pub saved: Vec<SavedItem>,
+    pub received_fleet_token: Option<String>,
 }
 
 pub struct ClientConn {
@@ -239,13 +251,51 @@ impl ClientConn {
         Ok((info, fleet_verified))
     }
 
+    async fn wait_for_approval(
+        &mut self,
+        transfer_id: &str,
+        status_token: Option<&str>,
+        poll_after_ms: u64,
+        show_waiting: bool,
+    ) -> Result<TransferStatusResponse> {
+        let interval = Duration::from_millis(poll_after_ms.clamp(200, 2000));
+        let deadline = Instant::now() + Duration::from_secs(125);
+        let uri = format!("/v2/transfers/{transfer_id}/status");
+        if show_waiting && io::stderr().is_terminal() {
+            eprint!("Waiting for receiver to accept...");
+            let _ = io::stderr().flush();
+        }
+        let result = loop {
+            tokio::time::sleep(interval).await;
+            let (status, body) = self
+                .send_request(Method::GET, &uri, empty_body(), None, status_token)
+                .await?;
+            let resp: TransferStatusResponse = Self::parse_json_or_err(status, &body)?;
+            match resp.status.as_str() {
+                "pending" => {
+                    if Instant::now() >= deadline {
+                        break Err(anyhow!("Timed out waiting for receiver to accept"));
+                    }
+                }
+                "accepted" | "completed" => break Ok(resp),
+                "rejected" => break Err(anyhow!("Receiver declined the transfer")),
+                other => break Err(anyhow!("Unexpected approval state: {other}")),
+            }
+        };
+        if show_waiting && io::stderr().is_terminal() {
+            eprint!("\r\x1b[2K");
+            let _ = io::stderr().flush();
+        }
+        result
+    }
+
     pub async fn send_text(
         &mut self,
         sender_name: &str,
         text: String,
         destination: Destination,
         save: bool,
-    ) -> Result<(bool, Option<String>)> {
+    ) -> Result<TextSendResult> {
         ensure!(text.len() <= MAX_TEXT_BYTES, "Text exceeds the 1 MiB limit");
         let offer = OfferRequest {
             sender_name: sender_name.to_owned(),
@@ -271,9 +321,24 @@ impl ClientConn {
             OfferResponse::Completed {
                 clipboard,
                 saved_as,
-            } => Ok((clipboard, saved_as)),
-            OfferResponse::Pending { .. } => {
-                bail!("Receiver requires interactive approval (not yet enabled)")
+            } => Ok(TextSendResult {
+                clipboard,
+                saved_as,
+                received_fleet_token: None,
+            }),
+            OfferResponse::Pending {
+                transfer_id,
+                poll_after_ms,
+                status_token,
+            } => {
+                let approved = self
+                    .wait_for_approval(&transfer_id, status_token.as_deref(), poll_after_ms, true)
+                    .await?;
+                Ok(TextSendResult {
+                    clipboard: approved.clipboard.unwrap_or(false),
+                    saved_as: approved.saved_as,
+                    received_fleet_token: approved.fleet_token,
+                })
             }
             OfferResponse::Accepted { .. } => bail!("Unexpected response for text transfer"),
         }
@@ -285,7 +350,7 @@ impl ClientConn {
         payload: PreparedPayload,
         destination: Destination,
         show_progress: bool,
-    ) -> Result<Vec<SavedItem>> {
+    ) -> Result<PayloadSendResult> {
         let total_bytes: u64 = payload.files.iter().map(|f| f.size).sum();
         let offer = OfferRequest {
             sender_name: sender_name.to_owned(),
@@ -314,15 +379,35 @@ impl ClientConn {
             )
             .await?;
         let resp: OfferResponse = Self::parse_json_or_err(status, &body)?;
-        let (transfer_id, upload_token) = match resp {
+        let (transfer_id, upload_token, received_fleet_token) = match resp {
             OfferResponse::Accepted {
                 transfer_id,
                 upload_token,
-            } => (transfer_id, upload_token),
-            OfferResponse::Pending { .. } => {
-                bail!("Receiver is in 'ask' mode and requires manual approval")
+            } => (transfer_id, upload_token, None),
+            OfferResponse::Pending {
+                transfer_id,
+                poll_after_ms,
+                status_token,
+            } => {
+                let approved = self
+                    .wait_for_approval(
+                        &transfer_id,
+                        status_token.as_deref(),
+                        poll_after_ms,
+                        show_progress,
+                    )
+                    .await?;
+                let tok = approved
+                    .upload_token
+                    .context("Missing upload token after receiver approval")?;
+                (transfer_id, tok, approved.fleet_token)
             }
-            OfferResponse::Completed { .. } => return Ok(Vec::new()),
+            OfferResponse::Completed { .. } => {
+                return Ok(PayloadSendResult {
+                    saved: Vec::new(),
+                    received_fleet_token: None,
+                });
+            }
         };
 
         let progress = Arc::new(AtomicU64::new(0));
@@ -382,7 +467,10 @@ impl ClientConn {
             )
             .await?;
         let commit_resp: CommitResponse = Self::parse_json_or_err(status, &body)?;
-        Ok(commit_resp.saved)
+        Ok(PayloadSendResult {
+            saved: commit_resp.saved,
+            received_fleet_token,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

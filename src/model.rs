@@ -18,10 +18,9 @@ pub const MAX_FOLDER_DEPTH: usize = 64;
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024; // 1 MiB
 pub const MAX_JSON_BYTES: usize = 1024 * 1024; // 1 MiB
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Policy {
-    #[default]
     #[value(name = "fleet-only")]
     FleetOnly,
     #[value(name = "open")]
@@ -30,10 +29,32 @@ pub enum Policy {
     Ask,
 }
 
+impl Default for Policy {
+    fn default() -> Self {
+        Self::default_for_session()
+    }
+}
+
 impl Policy {
+    pub fn default_for_session() -> Self {
+        if crate::desktop::has_gui_session() {
+            Self::Ask
+        } else {
+            Self::FleetOnly
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::FleetOnly => "fleet-only",
+            Self::Open => "open",
+            Self::Ask => "ask",
+        }
+    }
+
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::FleetOnly => "fleet_only",
             Self::Open => "open",
             Self::Ask => "ask",
         }
@@ -245,7 +266,7 @@ impl Default for Config {
         Self {
             name: default_device_name(),
             port: DEFAULT_PORT,
-            policy: Policy::FleetOnly,
+            policy: Policy::default_for_session(),
             fleet_key: None,
             folders: BTreeMap::new(),
             defaults: BTreeMap::new(),

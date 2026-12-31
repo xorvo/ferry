@@ -289,6 +289,106 @@ fn pin_join_transfers_fleet_key_over_tls() {
     );
 }
 
+#[test]
+fn ask_mode_accept_decline_and_auto_trust() {
+    let sender = Node::new("iphone-sim");
+    let receiver = Node::new("mac-mini-sim");
+    // Receiver has NO fleet key initially and uses ask policy
+    receiver.ok(&["policy", "ask"]);
+
+    let port = free_port();
+    let (_d, addr) = receiver.start_daemon(port);
+
+    // 1. Decline a pending text offer
+    let decline_sender = sender
+        .cmd()
+        .args(["send", "--text", "please decline me", "--to", &addr])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let tid = wait_for_pending_id(&receiver);
+    receiver.ok(&["decline", &tid]);
+    let decline_out = decline_sender.wait_with_output().unwrap();
+    assert!(!decline_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&decline_out.stderr).contains("declined"),
+        "stderr={}",
+        String::from_utf8_lossy(&decline_out.stderr)
+    );
+
+    // 2. Accept once for a file transfer (does not trust sender yet)
+    fs::write(sender.home.join("once.txt"), "one time").unwrap();
+    let once_sender = sender
+        .cmd()
+        .args(["send", "once.txt", "--to", &addr])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let tid2 = wait_for_pending_id(&receiver);
+    receiver.ok(&["accept", &tid2]);
+    let once_out = once_sender.wait_with_output().unwrap();
+    assert!(
+        once_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&once_out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(receiver.home.join("Ferry/Inbox/once.txt")).unwrap(),
+        "one time"
+    );
+
+    // 3. Accept & Trust pairs both devices automatically (auto-generating a fleet key!)
+    fs::write(sender.home.join("trust.txt"), "trust me").unwrap();
+    let trust_sender = sender
+        .cmd()
+        .args(["send", "trust.txt", "--to", &addr])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let tid3 = wait_for_pending_id(&receiver);
+    receiver.ok(&["accept", &tid3, "--trust"]);
+    let trust_out = trust_sender.wait_with_output().unwrap();
+    assert!(
+        trust_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&trust_out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(receiver.home.join("Ferry/Inbox/trust.txt")).unwrap(),
+        "trust me"
+    );
+
+    // 4. Subsequent transfer auto-accepts immediately even under fleet-only!
+    receiver.ok(&["policy", "fleet-only"]);
+    fs::write(sender.home.join("auto.txt"), "zero prompt").unwrap();
+    sender.ok(&["send", "auto.txt", "--to", &addr]);
+    assert_eq!(
+        fs::read_to_string(receiver.home.join("Ferry/Inbox/auto.txt")).unwrap(),
+        "zero prompt"
+    );
+}
+
+fn wait_for_pending_id(receiver: &Node) -> String {
+    for _ in 0..100 {
+        let out = receiver.ok(&["pending"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("No pending")
+                && let Some(id) = trimmed.split_whitespace().next()
+            {
+                return id.to_owned();
+            }
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    panic!("no pending transfer appeared on receiver");
+}
+
 fn read_pin_from_stdout(stdout: std::process::ChildStdout) -> String {
     use std::io::{BufRead, BufReader};
     let reader = BufReader::new(stdout);

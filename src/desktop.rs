@@ -1,3 +1,4 @@
+use crate::protocol::OfferDecision;
 use anyhow::{Result, bail};
 use std::{
     env,
@@ -114,6 +115,68 @@ fn applescript_quote(s: &str) -> String {
         })
         .collect();
     format!("\"{clean}\"")
+}
+
+/// Interactive fallback prompt when `policy = ask` and no Menu Bar / tray GUI is actively
+/// polling the daemon. Returns `None` if headless or if the user dismissed/timed out.
+pub fn prompt_incoming_offer(sender_name: &str, summary: &str) -> Option<OfferDecision> {
+    if !has_gui_session() {
+        return None;
+    }
+    if cfg!(target_os = "macos") {
+        let prompt = format!("{sender_name} wants to send:\n{summary}");
+        let script = format!(
+            concat!(
+                "set r to display dialog {} with title \"Ferry\" ",
+                "buttons {{\"Decline\", \"Accept\", \"Accept & Trust\"}} ",
+                "default button \"Accept & Trust\" cancel button \"Decline\" giving up after 110\n",
+                "if gave up of r then return \"timeout\"\n",
+                "return button returned of r"
+            ),
+            applescript_quote(&prompt)
+        );
+        let out = Command::new("osascript")
+            .args(["-e", &script])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            // User clicked cancel button ("Decline")
+            return Some(OfferDecision::Decline);
+        }
+        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        return match chosen.as_str() {
+            "Accept & Trust" => Some(OfferDecision::AcceptAndTrust),
+            "Accept" => Some(OfferDecision::Accept),
+            "Decline" => Some(OfferDecision::Decline),
+            _ => None,
+        };
+    }
+
+    // Linux desktop: GNOME/KDE/XFCE libnotify `notify-send` >= 0.8 supports `--action` + `--wait`
+    let out = Command::new("notify-send")
+        .args([
+            "--app-name=Ferry",
+            "--wait",
+            "--expire-time=110000",
+            "--action=trust=Accept & Trust",
+            "--action=accept=Accept",
+            "--action=decline=Decline",
+            &format!("Ferry · From {sender_name}"),
+            summary,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "trust" => Some(OfferDecision::AcceptAndTrust),
+        "accept" => Some(OfferDecision::Accept),
+        "decline" => Some(OfferDecision::Decline),
+        _ => None,
+    }
 }
 
 pub fn clipboard_status() -> &'static str {

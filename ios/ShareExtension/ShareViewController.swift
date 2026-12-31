@@ -41,6 +41,7 @@ private struct ShareExtensionView: View {
     @State private var sharedText: String?
     @State private var isPreparing = true
     @State private var isSending = false
+    @State private var waitingForApprovalOn: String?
     @State private var progress: TransferProgress?
     @State private var destination: FerryDestination = .inbox
     @State private var statusText: String?
@@ -48,6 +49,14 @@ private struct ShareExtensionView: View {
 
     private var onlinePeers: [FerryPeer] {
         discovery.peers.filter(\.online)
+    }
+
+    private var myDevices: [FerryPeer] {
+        onlinePeers.filter(\.fleetVerified)
+    }
+
+    private var nearbyPeers: [FerryPeer] {
+        onlinePeers.filter { !$0.fleetVerified }
     }
 
     var body: some View {
@@ -82,31 +91,12 @@ private struct ShareExtensionView: View {
                     .pickerStyle(.menu)
                 }
 
-                Section("Send To") {
-                    if onlinePeers.isEmpty {
-                        HStack {
-                            if discovery.isScanning { ProgressView().controlSize(.small) }
-                            Text(discovery.isScanning ? "Searching nearby Ferry devices…" : "No online Ferry devices")
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        ForEach(onlinePeers) { peer in
-                            Button {
-                                Task { await send(to: peer) }
-                            } label: {
-                                HStack {
-                                    Image(systemName: peer.platformIcon)
-                                    VStack(alignment: .leading) {
-                                        Text(peer.name).font(.body.weight(.semibold))
-                                        Text("\(peer.via.label) · \(peer.host)")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Image(systemName: "paperplane.fill")
-                                }
-                            }
-                            .disabled(isPreparing || isSending || (stagedFiles.isEmpty && sharedText == nil))
+                if let waiting = waitingForApprovalOn {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Waiting for \(waiting) to accept…")
+                                .font(.subheadline)
                         }
                     }
                 }
@@ -124,7 +114,28 @@ private struct ShareExtensionView: View {
                     Section { Label(ok, systemImage: "checkmark.circle.fill") }
                 }
                 if let err = errorText {
-                    Section { Label(err, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red) }
+                    Section { Label(err, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
+                }
+
+                if onlinePeers.isEmpty {
+                    Section("Send To") {
+                        HStack {
+                            if discovery.isScanning { ProgressView().controlSize(.small) }
+                            Text(discovery.isScanning ? "Searching nearby Ferry devices…" : "No online Ferry devices")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
+                    if !myDevices.isEmpty {
+                        Section("My Devices") {
+                            ForEach(myDevices) { peer in sharePeerRow(peer) }
+                        }
+                    }
+                    if !nearbyPeers.isEmpty {
+                        Section("Nearby") {
+                            ForEach(nearbyPeers) { peer in sharePeerRow(peer) }
+                        }
+                    }
                 }
             }
             .navigationTitle("Send with Ferry")
@@ -187,24 +198,67 @@ private struct ShareExtensionView: View {
         }
     }
 
+    @ViewBuilder
+    private func sharePeerRow(_ peer: FerryPeer) -> some View {
+        Button {
+            Task { await send(to: peer) }
+        } label: {
+            HStack {
+                Image(systemName: peer.platformIcon)
+                    .foregroundStyle(peer.canSend ? .primary : .secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(peer.name)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(peer.canSend ? .primary : .secondary)
+                    Text("\(peer.accessState.label) · \(peer.via.label)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: peer.canSend ? "paperplane.fill" : "lock.fill")
+                    .foregroundStyle(peer.canSend ? .accentColor : .orange)
+            }
+        }
+        .disabled(!peer.canSend || isPreparing || isSending || (stagedFiles.isEmpty && sharedText == nil))
+    }
+
     private func send(to peer: FerryPeer) async {
         isSending = true
         errorText = nil
-        defer { isSending = false }
+        waitingForApprovalOn = nil
+        defer {
+            isSending = false
+            waitingForApprovalOn = nil
+        }
         do {
             let client = FerryClient(host: peer.host, port: peer.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 30)
+            var receivedToken: String?
             if !stagedFiles.isEmpty {
-                let saved = try await client.sendFiles(
+                let res = try await client.sendFiles(
                     senderName: store.deviceName,
                     files: stagedFiles,
-                    destination: destination
-                ) { prog in
-                    Task { @MainActor in self.progress = prog }
-                }
-                statusText = "Sent \(saved.count) file(s) to \(peer.name)"
+                    destination: destination,
+                    onWaitingForApproval: {
+                        Task { @MainActor in self.waitingForApprovalOn = peer.name }
+                    },
+                    onProgress: { prog in
+                        Task { @MainActor in
+                            self.waitingForApprovalOn = nil
+                            self.progress = prog
+                        }
+                    }
+                )
+                receivedToken = res.receivedFleetToken
+                statusText = "Sent \(res.saved.count) file(s) to \(peer.name)"
             } else if let text = sharedText {
-                _ = try await client.sendText(senderName: store.deviceName, text: text, destination: destination)
+                let res = try await client.sendText(senderName: store.deviceName, text: text, destination: destination) {
+                    Task { @MainActor in self.waitingForApprovalOn = peer.name }
+                }
+                receivedToken = res.receivedFleetToken
                 statusText = "Sent text to \(peer.name)"
+            }
+            if let tok = receivedToken, let fk = try? FleetKey.fromToken(tok) {
+                store.setFleetKey(fk)
             }
             try? await Task.sleep(nanoseconds: 700_000_000)
             cleanup()

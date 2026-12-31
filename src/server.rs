@@ -1,24 +1,25 @@
 use crate::{
+    client,
     crypto::{
         FleetKey, Identity, ct_eq_hex, derive_join_keys, encrypt_fleet_key, mac_join,
         new_ephemeral_x25519, random_hex, random_pin,
     },
     desktop,
-    discovery::MdnsAdvertiser,
+    discovery::{self, MdnsAdvertiser},
     expiry,
     model::{
         Config, Destination, MAX_FOLDER_ITEMS, MAX_JSON_BYTES, MAX_TEXT_BYTES, Policy,
-        control_socket_path, lock_file, platform_name, valid_filename, valid_rel_path,
+        control_socket_path, home, lock_file, platform_name, valid_filename, valid_rel_path,
     },
     protocol::{
-        CommitRequest, CommitResponse, ControlRequest, ControlResponse, ErrorResponse,
-        InfoResponse, ItemUploadResponse, JoinFinishRequest, JoinFinishResponse, JoinStartRequest,
-        JoinStartResponse, OfferKind, OfferRequest, OfferResponse, PROTOCOL_VERSION,
-        TransferStatusResponse,
+        CommitRequest, CommitResponse, ControlRequest, ControlResponse, DaemonStateSnapshot,
+        ErrorResponse, InfoResponse, ItemUploadResponse, JoinFinishRequest, JoinFinishResponse,
+        JoinStartRequest, JoinStartResponse, OfferDecision, OfferKind, OfferRequest, OfferResponse,
+        PROTOCOL_VERSION, PendingOfferSummary, RecentReceived, TransferStatusResponse,
     },
     storage::{self, StagedFolderItem},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{
@@ -47,7 +48,37 @@ use x25519_dalek::PublicKey as X25519Public;
 
 const MAX_AUTH_SKEW_SECS: u64 = 300;
 const STAGING_TTL_SECS: u64 = 900;
+const PENDING_TTL_SECS: u64 = 120;
 const MAX_JOIN_FAILURES: u32 = 5;
+const GUI_HEARTBEAT_TTL_SECS: u64 = 8;
+const MAX_RECENT_RECEIVED: usize = 30;
+
+enum PendingState {
+    Pending,
+    Accepted {
+        upload_token: String,
+        fleet_token: Option<String>,
+    },
+    Completed {
+        clipboard: bool,
+        saved_as: Option<String>,
+        fleet_token: Option<String>,
+    },
+    Rejected,
+}
+
+struct PendingOffer {
+    status_token: String,
+    sender_device_id: String,
+    offer: OfferRequest,
+    summary: String,
+    total_bytes: u64,
+    item_count: usize,
+    created: Instant,
+    created_at: u64,
+    expires_at: u64,
+    state: PendingState,
+}
 
 enum StagedTarget {
     Files {
@@ -101,11 +132,35 @@ struct ServerState {
     identity: Identity,
     port: u16,
     transfers: Mutex<HashMap<String, ActiveTransfer>>,
+    pending_offers: Mutex<HashMap<String, PendingOffer>>,
+    recent_received: Mutex<Vec<RecentReceived>>,
+    last_gui_poll: Mutex<Option<Instant>>,
     invite: Mutex<Option<ActiveInvite>>,
     mdns: Mutex<Option<MdnsAdvertiser>>,
 }
 
 impl ServerState {
+    fn has_active_gui(&self) -> bool {
+        self.last_gui_poll
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(GUI_HEARTBEAT_TTL_SECS))
+    }
+
+    fn note_gui_poll(&self) {
+        if let Ok(mut g) = self.last_gui_poll.lock() {
+            *g = Some(Instant::now());
+        }
+    }
+
+    fn record_received(&self, item: RecentReceived) {
+        if let Ok(mut list) = self.recent_received.lock() {
+            list.insert(0, item);
+            list.truncate(MAX_RECENT_RECEIVED);
+        }
+    }
+
     fn is_inviting(&self) -> bool {
         let now = expiry::now().unwrap_or(0);
         let mut guard = self.invite.lock().expect("invite mutex");
@@ -139,17 +194,35 @@ impl ServerState {
             if let Ok(mdns) = self.mdns.lock()
                 && let Some(adv) = mdns.as_ref()
             {
-                adv.update(&cfg.name, fleet_prefix.as_deref(), inv);
+                adv.update(&cfg.name, fleet_prefix.as_deref(), cfg.policy, inv);
             }
         }
     }
 
-    fn open_invite(&self, ttl_secs: u64) -> Result<(String, u64)> {
+    fn ensure_fleet_key(&self) -> Result<FleetKey> {
         let cfg = Config::read()?;
-        ensure!(
-            cfg.fleet_key.is_some(),
-            "Not in a fleet yet. Run 'ferry init' first."
-        );
+        if let Some(hex) = cfg.fleet_key.as_deref() {
+            return FleetKey::from_hex(hex);
+        }
+        let fk = FleetKey::generate();
+        Config::edit(|c| {
+            if c.fleet_key.is_none() {
+                c.fleet_key = Some(fk.to_hex());
+            }
+            Ok(())
+        })?;
+        self.refresh_mdns();
+        let updated = Config::read()?;
+        FleetKey::from_hex(
+            updated
+                .fleet_key
+                .as_deref()
+                .context("Fleet key missing after initialization")?,
+        )
+    }
+
+    fn open_invite(&self, ttl_secs: u64) -> Result<(String, u64, String)> {
+        let fk = self.ensure_fleet_key()?;
         let pin = random_pin();
         let expires_at = expiry::now()? + ttl_secs.clamp(30, 1800);
         {
@@ -162,7 +235,7 @@ impl ServerState {
             });
         }
         self.refresh_mdns();
-        Ok((pin, expires_at))
+        Ok((pin, expires_at, fk.to_token()))
     }
 
     fn close_invite(&self) {
@@ -177,7 +250,74 @@ impl ServerState {
         let mut transfers = self.transfers.lock().expect("transfers mutex");
         transfers.retain(|_, t| t.created.elapsed() < Duration::from_secs(STAGING_TTL_SECS));
         drop(transfers);
+        let mut pending = self.pending_offers.lock().expect("pending mutex");
+        pending.retain(|_, p| p.created.elapsed() < Duration::from_secs(PENDING_TTL_SECS + 60));
+        drop(pending);
         let _ = self.is_inviting();
+    }
+
+    fn snapshot(&self) -> Result<DaemonStateSnapshot> {
+        let cfg = Config::read()?;
+        let fk = cfg
+            .fleet_key
+            .as_deref()
+            .and_then(|h| FleetKey::from_hex(h).ok());
+        let now = expiry::now().unwrap_or(0);
+        let (active_invite_pin, invite_expires_at) = {
+            let mut guard = self.invite.lock().expect("invite mutex");
+            if let Some(inv) = guard.as_ref() {
+                if inv.expires_at > now && inv.failures < MAX_JOIN_FAILURES {
+                    (Some(inv.pin.clone()), Some(inv.expires_at))
+                } else {
+                    *guard = None;
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        };
+        let pending_offers = {
+            let guard = self.pending_offers.lock().expect("pending mutex");
+            let mut list: Vec<PendingOfferSummary> = guard
+                .iter()
+                .filter(|(_, p)| matches!(p.state, PendingState::Pending) && p.expires_at > now)
+                .map(|(id, p)| PendingOfferSummary {
+                    transfer_id: id.clone(),
+                    sender_device_id: p.sender_device_id.clone(),
+                    sender_name: p.offer.sender_name.clone(),
+                    kind: p.offer.kind,
+                    summary: p.summary.clone(),
+                    destination: p.offer.destination.label().to_owned(),
+                    item_count: p.item_count,
+                    total_bytes: p.total_bytes,
+                    created_at: p.created_at,
+                    expires_at: p.expires_at,
+                })
+                .collect();
+            list.sort_by_key(|p| p.created_at);
+            list
+        };
+        let recent_received = self.recent_received.lock().expect("recent mutex").clone();
+        let local_ips = discovery::local_ipv4_addrs()
+            .into_iter()
+            .map(|ip| ip.to_string())
+            .collect();
+        let inbox_path = home()?.join("Ferry/Inbox").to_string_lossy().into_owned();
+        Ok(DaemonStateSnapshot {
+            device_id: self.identity.device_id.clone(),
+            name: cfg.name.clone(),
+            port: self.port,
+            policy: cfg.policy,
+            fleet_id: fk.as_ref().map(FleetKey::fleet_id),
+            fleet_token: fk.as_ref().map(FleetKey::to_token),
+            active_invite_pin,
+            invite_expires_at,
+            local_ips,
+            folders: cfg.folder_names(),
+            inbox_path,
+            pending_offers,
+            recent_received,
+        })
     }
 }
 
@@ -219,6 +359,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
             &cfg.name,
             local_addr.port(),
             fleet_prefix.as_deref(),
+            cfg.policy,
             false,
         ) {
             Ok(adv) => Some(adv),
@@ -235,6 +376,9 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         identity,
         port: local_addr.port(),
         transfers: Mutex::new(HashMap::new()),
+        pending_offers: Mutex::new(HashMap::new()),
+        recent_received: Mutex::new(Vec::new()),
+        last_gui_poll: Mutex::new(None),
         invite: Mutex::new(None),
         mdns: Mutex::new(mdns),
     });
@@ -338,10 +482,11 @@ async fn handle_control(stream: tokio::net::UnixStream, state: Arc<ServerState>)
             device_id: state.identity.device_id.clone(),
         },
         Ok(ControlRequest::OpenInvite { ttl_secs }) => match state.open_invite(ttl_secs) {
-            Ok((pin, expires_at)) => ControlResponse::InviteOpened {
+            Ok((pin, expires_at, fleet_token)) => ControlResponse::InviteOpened {
                 pin,
                 expires_at,
                 port: state.port,
+                fleet_token: Some(fleet_token),
             },
             Err(e) => ControlResponse::Error {
                 message: format!("{e:#}"),
@@ -359,6 +504,46 @@ async fn handle_control(stream: tokio::net::UnixStream, state: Arc<ServerState>)
             ControlResponse::Ok {
                 port: state.port,
                 device_id: state.identity.device_id.clone(),
+            }
+        }
+        Ok(ControlRequest::GetState { gui_client }) => {
+            if gui_client {
+                state.note_gui_poll();
+            }
+            match state.snapshot() {
+                Ok(snap) => ControlResponse::State(Box::new(snap)),
+                Err(e) => ControlResponse::Error {
+                    message: format!("{e:#}"),
+                },
+            }
+        }
+        Ok(ControlRequest::RespondOffer {
+            transfer_id,
+            decision,
+        }) => match resolve_pending_offer(&state, &transfer_id, decision) {
+            Ok(()) => ControlResponse::OfferResolved {
+                transfer_id,
+                decision,
+            },
+            Err(e) => ControlResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
+        Ok(ControlRequest::SetPolicy { policy }) => {
+            match Config::edit(|c| {
+                c.policy = policy;
+                Ok(())
+            }) {
+                Ok(_) => {
+                    state.refresh_mdns();
+                    ControlResponse::Ok {
+                        port: state.port,
+                        device_id: state.identity.device_id.clone(),
+                    }
+                }
+                Err(e) => ControlResponse::Error {
+                    message: format!("{e:#}"),
+                },
             }
         }
         Err(e) => ControlResponse::Error {
@@ -496,19 +681,440 @@ fn verify_request_trust(
     }
 }
 
-fn check_policy(cfg: &Config, trust: AuthTrust) -> std::result::Result<(), Response<Full<Bytes>>> {
-    match (cfg.policy, trust) {
-        (_, AuthTrust::Fleet) => Ok(()),
-        (Policy::Open, AuthTrust::Unauthenticated) => Ok(()),
-        (Policy::FleetOnly, AuthTrust::Unauthenticated) => Err(err_resp(
-            StatusCode::FORBIDDEN,
-            "Receiver accepts fleet devices only. Join the same fleet or change receiver policy.",
-        )),
-        (Policy::Ask, AuthTrust::Unauthenticated) => Err(err_resp(
-            StatusCode::FORBIDDEN,
-            "Interactive approval for non-fleet devices is not enabled on this receiver",
-        )),
+fn summarize_offer(offer: &OfferRequest) -> (String, u64, usize) {
+    match offer.kind {
+        OfferKind::Text => {
+            let text = offer.text.as_deref().unwrap_or("");
+            let preview: String = text.lines().next().unwrap_or("").chars().take(60).collect();
+            let label = if preview.is_empty() {
+                format!("Text ({})", client::human_bytes(text.len() as u64))
+            } else {
+                format!("“{preview}”")
+            };
+            (label, text.len() as u64, 1)
+        }
+        OfferKind::Files => {
+            let total: u64 = offer.items.iter().map(|i| i.size).sum();
+            let label = if offer.items.len() == 1 {
+                format!("{} ({})", offer.items[0].path, client::human_bytes(total))
+            } else if let Some(first) = offer.items.first() {
+                format!(
+                    "{} + {} more ({})",
+                    first.path,
+                    offer.items.len() - 1,
+                    client::human_bytes(total)
+                )
+            } else {
+                "Files".into()
+            };
+            (label, total, offer.items.len())
+        }
+        OfferKind::Folder => {
+            let total: u64 = offer.items.iter().map(|i| i.size).sum();
+            let root = offer.root_name.as_deref().unwrap_or("Folder");
+            (
+                format!(
+                    "{root}/ ({} files, {})",
+                    offer.items.len(),
+                    client::human_bytes(total)
+                ),
+                total,
+                offer.items.len(),
+            )
+        }
     }
+}
+
+fn validate_offer_payload(
+    cfg: &Config,
+    offer: &OfferRequest,
+) -> std::result::Result<(), Response<Full<Bytes>>> {
+    match &offer.destination {
+        Destination::Folder(label) => {
+            if let Err(e) = cfg.destination_dir(label) {
+                return Err(err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")));
+            }
+        }
+        Destination::Temporary(_) => {
+            if let Err(e) = expiry::directory() {
+                return Err(err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{e:#}"),
+                ));
+            }
+        }
+    }
+    match offer.kind {
+        OfferKind::Text => {
+            let Some(ref text) = offer.text else {
+                return Err(err_resp(StatusCode::BAD_REQUEST, "Missing text payload"));
+            };
+            if text.len() > MAX_TEXT_BYTES {
+                return Err(err_resp(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Text exceeds 1 MiB limit",
+                ));
+            }
+        }
+        OfferKind::Files => {
+            if offer.items.is_empty() || offer.items.len() > MAX_FOLDER_ITEMS {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid file count in offer",
+                ));
+            }
+            for item in &offer.items {
+                if let Err(e) = valid_filename(&item.path) {
+                    return Err(err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")));
+                }
+            }
+        }
+        OfferKind::Folder => {
+            let Some(ref root_name) = offer.root_name else {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "Missing root_name for folder",
+                ));
+            };
+            if let Err(e) = valid_filename(root_name) {
+                return Err(err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")));
+            }
+            if offer.items.len() > MAX_FOLDER_ITEMS {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "Folder has too many files",
+                ));
+            }
+            for empty_rel in &offer.empty_dirs {
+                if let Err(e) = valid_rel_path(empty_rel) {
+                    return Err(err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")));
+                }
+            }
+            for item in &offer.items {
+                if let Err(e) = valid_rel_path(&item.path) {
+                    return Err(err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_pending_offer(
+    state: Arc<ServerState>,
+    cfg: &Config,
+    sender_device_id: String,
+    offer: OfferRequest,
+) -> Response<Full<Bytes>> {
+    if let Err(r) = validate_offer_payload(cfg, &offer) {
+        return r;
+    }
+    let transfer_id = random_hex(16);
+    let status_token = random_hex(16);
+    let (summary, total_bytes, item_count) = summarize_offer(&offer);
+    let now = expiry::now().unwrap_or(0);
+    let sender_name = offer.sender_name.clone();
+    let summary_for_prompt = summary.clone();
+    {
+        let mut pending = state.pending_offers.lock().expect("pending mutex");
+        pending.insert(
+            transfer_id.clone(),
+            PendingOffer {
+                status_token: status_token.clone(),
+                sender_device_id,
+                offer,
+                summary,
+                total_bytes,
+                item_count,
+                created: Instant::now(),
+                created_at: now,
+                expires_at: now + PENDING_TTL_SECS,
+                state: PendingState::Pending,
+            },
+        );
+    }
+
+    // If no Menu Bar / tray GUI is actively polling, fall back to a native desktop prompt
+    if !state.has_active_gui() && desktop::has_gui_session() {
+        let st_clone = state.clone();
+        let tid_clone = transfer_id.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(decision) =
+                desktop::prompt_incoming_offer(&sender_name, &summary_for_prompt)
+            {
+                let _ = resolve_pending_offer(&st_clone, &tid_clone, decision);
+            }
+        });
+    } else if state.has_active_gui() {
+        desktop::notify(
+            &format!("Ferry · From {sender_name}"),
+            &format!("{summary_for_prompt} — open Ferry in menu bar to accept"),
+        );
+    }
+
+    json_resp(
+        StatusCode::OK,
+        &OfferResponse::Pending {
+            transfer_id,
+            poll_after_ms: 500,
+            status_token: Some(status_token),
+        },
+    )
+}
+
+fn accept_offer_into_transfer(
+    state: &ServerState,
+    cfg: &Config,
+    transfer_id: String,
+    offer: OfferRequest,
+) -> std::result::Result<OfferResponse, Response<Full<Bytes>>> {
+    let (dest_dir, lifetime) = match &offer.destination {
+        Destination::Folder(label) => match cfg.destination_dir(label) {
+            Ok(d) => (d, None),
+            Err(e) => return Err(err_resp(StatusCode::BAD_REQUEST, format!("{e:#}"))),
+        },
+        Destination::Temporary(lt) => match expiry::directory() {
+            Ok(d) => (d, Some(*lt)),
+            Err(e) => {
+                return Err(err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{e:#}"),
+                ));
+            }
+        },
+    };
+
+    match offer.kind {
+        OfferKind::Text => {
+            let Some(text) = offer.text else {
+                return Err(err_resp(StatusCode::BAD_REQUEST, "Missing text payload"));
+            };
+            if text.len() > MAX_TEXT_BYTES {
+                return Err(err_resp(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Text exceeds 1 MiB limit",
+                ));
+            }
+            let copied = desktop::write_clipboard(&text);
+            let mut saved_as = None;
+            let mut saved_path = None;
+            if offer.save || !copied {
+                let expires = lifetime.and_then(|lt| expiry::now().ok().map(|n| n + lt.seconds()));
+                match storage::save_text_file(&dest_dir, &text, expires) {
+                    Ok(saved) => {
+                        saved_path = Some(
+                            dest_dir
+                                .join(&saved.saved_as)
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
+                        saved_as = Some(saved.saved_as);
+                    }
+                    Err(e) => {
+                        return Err(err_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Could not save text: {e:#}"),
+                        ));
+                    }
+                }
+            }
+            let preview: String = text.lines().next().unwrap_or("").chars().take(80).collect();
+            let note_body = if copied {
+                format!("From {} (copied): {preview}", offer.sender_name)
+            } else if let Some(ref f) = saved_as {
+                format!("From {} → {f}: {preview}", offer.sender_name)
+            } else {
+                format!("From {}: {preview}", offer.sender_name)
+            };
+            desktop::notify("Ferry · Text received", &note_body);
+            state.record_received(RecentReceived {
+                id: random_hex(8),
+                timestamp: expiry::now().unwrap_or(0),
+                sender_name: offer.sender_name,
+                kind: OfferKind::Text,
+                title: if preview.is_empty() {
+                    "Text snippet".into()
+                } else {
+                    preview
+                },
+                path: saved_path,
+                size: text.len() as u64,
+                destination: offer.destination.label().to_owned(),
+            });
+            Ok(OfferResponse::Completed {
+                clipboard: copied,
+                saved_as,
+            })
+        }
+        OfferKind::Files => {
+            if offer.items.is_empty() || offer.items.len() > MAX_FOLDER_ITEMS {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid file count in offer",
+                ));
+            }
+            let mut slots = Vec::with_capacity(offer.items.len());
+            for item in &offer.items {
+                if let Err(e) = valid_filename(&item.path) {
+                    return Err(err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")));
+                }
+                slots.push(StagedFileSlot {
+                    requested: item.path.clone(),
+                    expected_size: item.size,
+                    staged: None,
+                    sha256: None,
+                });
+            }
+            let upload_token = random_hex(16);
+            let transfer = ActiveTransfer {
+                upload_token: upload_token.clone(),
+                sender_name: offer.sender_name,
+                destination: offer.destination,
+                created: Instant::now(),
+                target: StagedTarget::Files {
+                    dest_dir,
+                    items: slots,
+                },
+            };
+            state
+                .transfers
+                .lock()
+                .expect("transfers mutex")
+                .insert(transfer_id.clone(), transfer);
+            Ok(OfferResponse::Accepted {
+                transfer_id,
+                upload_token,
+            })
+        }
+        OfferKind::Folder => {
+            let Some(root_name) = offer.root_name else {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "Missing root_name for folder",
+                ));
+            };
+            if let Err(e) = valid_filename(&root_name) {
+                return Err(err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")));
+            }
+            if offer.items.len() > MAX_FOLDER_ITEMS {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "Folder has too many files",
+                ));
+            }
+            let staging_dir = match tempfile::Builder::new()
+                .prefix(".ferry-dir-")
+                .tempdir_in(&dest_dir)
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    return Err(err_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Could not create folder staging dir: {e}"),
+                    ));
+                }
+            };
+            for empty_rel in &offer.empty_dirs {
+                let rel_pb = match valid_rel_path(empty_rel) {
+                    Ok(p) => p,
+                    Err(e) => return Err(err_resp(StatusCode::BAD_REQUEST, format!("{e:#}"))),
+                };
+                if let Err(e) = fs::create_dir_all(staging_dir.path().join(rel_pb)) {
+                    return Err(err_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Could not create subdirectory: {e}"),
+                    ));
+                }
+            }
+            let mut slots = Vec::with_capacity(offer.items.len());
+            for item in &offer.items {
+                if let Err(e) = valid_rel_path(&item.path) {
+                    return Err(err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")));
+                }
+                slots.push(StagedFolderSlot {
+                    rel_path: item.path.clone(),
+                    expected_size: item.size,
+                    staged_path: None,
+                    sha256: None,
+                });
+            }
+            let upload_token = random_hex(16);
+            let transfer = ActiveTransfer {
+                upload_token: upload_token.clone(),
+                sender_name: offer.sender_name,
+                destination: offer.destination,
+                created: Instant::now(),
+                target: StagedTarget::Folder {
+                    dest_dir,
+                    root_name,
+                    staging_dir,
+                    items: slots,
+                },
+            };
+            state
+                .transfers
+                .lock()
+                .expect("transfers mutex")
+                .insert(transfer_id.clone(), transfer);
+            Ok(OfferResponse::Accepted {
+                transfer_id,
+                upload_token,
+            })
+        }
+    }
+}
+
+fn resolve_pending_offer(
+    state: &ServerState,
+    transfer_id: &str,
+    decision: OfferDecision,
+) -> Result<()> {
+    let offer_clone = {
+        let mut pending = state.pending_offers.lock().expect("pending mutex");
+        let Some(entry) = pending.get_mut(transfer_id) else {
+            anyhow::bail!("Unknown or expired transfer {transfer_id}");
+        };
+        if !matches!(entry.state, PendingState::Pending) {
+            return Ok(());
+        }
+        if decision == OfferDecision::Decline {
+            entry.state = PendingState::Rejected;
+            return Ok(());
+        }
+        entry.offer.clone()
+    };
+
+    let fleet_token = if decision == OfferDecision::AcceptAndTrust {
+        Some(state.ensure_fleet_key()?.to_token())
+    } else {
+        None
+    };
+
+    let cfg = Config::read()?;
+    let next_state =
+        match accept_offer_into_transfer(state, &cfg, transfer_id.to_owned(), offer_clone) {
+            Ok(OfferResponse::Accepted { upload_token, .. }) => PendingState::Accepted {
+                upload_token,
+                fleet_token,
+            },
+            Ok(OfferResponse::Completed {
+                clipboard,
+                saved_as,
+            }) => PendingState::Completed {
+                clipboard,
+                saved_as,
+                fleet_token,
+            },
+            Ok(OfferResponse::Pending { .. }) | Err(_) => PendingState::Rejected,
+        };
+
+    let mut pending = state.pending_offers.lock().expect("pending mutex");
+    if let Some(entry) = pending.get_mut(transfer_id)
+        && matches!(entry.state, PendingState::Pending)
+    {
+        entry.state = next_state;
+    }
+    Ok(())
 }
 
 async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Response<Full<Bytes>> {
@@ -549,21 +1155,37 @@ async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Response<Full
         Ok(t) => t,
         Err(r) => return r,
     };
-    if let Err(r) = check_policy(&cfg, trust) {
-        return r;
-    }
 
     if method == Method::POST && path == "/v2/offers" {
         let offer: OfferRequest = match read_json_body(req.into_body()).await {
             Ok(v) => v,
             Err(r) => return r,
         };
-        return handle_offer(&state, &cfg, offer);
+        let sender_device_id = headers
+            .get("x-ferry-device-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        return match (cfg.policy, trust) {
+            (_, AuthTrust::Fleet) | (Policy::Open, AuthTrust::Unauthenticated) => {
+                handle_offer(&state, &cfg, offer)
+            }
+            (Policy::Ask, AuthTrust::Unauthenticated) => {
+                handle_pending_offer(state.clone(), &cfg, sender_device_id, offer)
+            }
+            (Policy::FleetOnly, AuthTrust::Unauthenticated) => err_resp(
+                StatusCode::FORBIDDEN,
+                "This device only accepts paired devices. Pair once with QR or PIN, or switch its receive policy to Ask.",
+            ),
+        };
     }
 
     if let Some(rest) = path.strip_prefix("/v2/transfers/") {
         let parts: Vec<&str> = rest.split('/').collect();
         match (method, parts.as_slice()) {
+            (Method::GET, [transfer_id, "status"]) => {
+                return handle_transfer_status(&state, transfer_id, &headers);
+            }
             (Method::PUT, [transfer_id, "items", index_str]) => {
                 let Ok(index) = index_str.parse::<usize>() else {
                     return err_resp(StatusCode::BAD_REQUEST, "Invalid item index");
@@ -580,9 +1202,6 @@ async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Response<Full
             }
             (Method::DELETE, [transfer_id]) => {
                 return handle_cancel(&state, transfer_id, &headers);
-            }
-            (Method::GET, [transfer_id, "status"]) => {
-                return handle_transfer_status(&state, transfer_id);
             }
             _ => {}
         }
@@ -625,170 +1244,9 @@ fn handle_info(state: &ServerState, cfg: &Config, query: Option<&str>) -> Respon
 }
 
 fn handle_offer(state: &ServerState, cfg: &Config, offer: OfferRequest) -> Response<Full<Bytes>> {
-    let (dest_dir, lifetime) = match &offer.destination {
-        Destination::Folder(label) => match cfg.destination_dir(label) {
-            Ok(d) => (d, None),
-            Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")),
-        },
-        Destination::Temporary(lt) => match expiry::directory() {
-            Ok(d) => (d, Some(*lt)),
-            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
-        },
-    };
-
-    match offer.kind {
-        OfferKind::Text => {
-            let Some(text) = offer.text else {
-                return err_resp(StatusCode::BAD_REQUEST, "Missing text payload");
-            };
-            if text.len() > MAX_TEXT_BYTES {
-                return err_resp(StatusCode::PAYLOAD_TOO_LARGE, "Text exceeds 1 MiB limit");
-            }
-            let copied = desktop::write_clipboard(&text);
-            let mut saved_as = None;
-            if offer.save || !copied {
-                let expires = lifetime.and_then(|lt| expiry::now().ok().map(|n| n + lt.seconds()));
-                match storage::save_text_file(&dest_dir, &text, expires) {
-                    Ok(saved) => saved_as = Some(saved.saved_as),
-                    Err(e) => {
-                        return err_resp(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("Could not save text: {e:#}"),
-                        );
-                    }
-                }
-            }
-            let preview: String = text.lines().next().unwrap_or("").chars().take(80).collect();
-            let note_body = if copied {
-                format!("From {} (copied): {preview}", offer.sender_name)
-            } else if let Some(ref f) = saved_as {
-                format!("From {} → {f}: {preview}", offer.sender_name)
-            } else {
-                format!("From {}: {preview}", offer.sender_name)
-            };
-            desktop::notify("Ferry · Text received", &note_body);
-            json_resp(
-                StatusCode::OK,
-                &OfferResponse::Completed {
-                    clipboard: copied,
-                    saved_as,
-                },
-            )
-        }
-        OfferKind::Files => {
-            if offer.items.is_empty() || offer.items.len() > MAX_FOLDER_ITEMS {
-                return err_resp(StatusCode::BAD_REQUEST, "Invalid file count in offer");
-            }
-            let mut slots = Vec::with_capacity(offer.items.len());
-            for item in &offer.items {
-                if let Err(e) = valid_filename(&item.path) {
-                    return err_resp(StatusCode::BAD_REQUEST, format!("{e:#}"));
-                }
-                slots.push(StagedFileSlot {
-                    requested: item.path.clone(),
-                    expected_size: item.size,
-                    staged: None,
-                    sha256: None,
-                });
-            }
-            let transfer_id = random_hex(16);
-            let upload_token = random_hex(16);
-            let transfer = ActiveTransfer {
-                upload_token: upload_token.clone(),
-                sender_name: offer.sender_name,
-                destination: offer.destination,
-                created: Instant::now(),
-                target: StagedTarget::Files {
-                    dest_dir,
-                    items: slots,
-                },
-            };
-            state
-                .transfers
-                .lock()
-                .expect("transfers mutex")
-                .insert(transfer_id.clone(), transfer);
-            json_resp(
-                StatusCode::OK,
-                &OfferResponse::Accepted {
-                    transfer_id,
-                    upload_token,
-                },
-            )
-        }
-        OfferKind::Folder => {
-            let Some(root_name) = offer.root_name else {
-                return err_resp(StatusCode::BAD_REQUEST, "Missing root_name for folder");
-            };
-            if let Err(e) = valid_filename(&root_name) {
-                return err_resp(StatusCode::BAD_REQUEST, format!("{e:#}"));
-            }
-            if offer.items.len() > MAX_FOLDER_ITEMS {
-                return err_resp(StatusCode::BAD_REQUEST, "Folder has too many files");
-            }
-            let staging_dir = match tempfile::Builder::new()
-                .prefix(".ferry-dir-")
-                .tempdir_in(&dest_dir)
-            {
-                Ok(d) => d,
-                Err(e) => {
-                    return err_resp(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Could not create folder staging dir: {e}"),
-                    );
-                }
-            };
-            for empty_rel in &offer.empty_dirs {
-                let rel_pb = match valid_rel_path(empty_rel) {
-                    Ok(p) => p,
-                    Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")),
-                };
-                if let Err(e) = fs::create_dir_all(staging_dir.path().join(rel_pb)) {
-                    return err_resp(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Could not create subdirectory: {e}"),
-                    );
-                }
-            }
-            let mut slots = Vec::with_capacity(offer.items.len());
-            for item in &offer.items {
-                if let Err(e) = valid_rel_path(&item.path) {
-                    return err_resp(StatusCode::BAD_REQUEST, format!("{e:#}"));
-                }
-                slots.push(StagedFolderSlot {
-                    rel_path: item.path.clone(),
-                    expected_size: item.size,
-                    staged_path: None,
-                    sha256: None,
-                });
-            }
-            let transfer_id = random_hex(16);
-            let upload_token = random_hex(16);
-            let transfer = ActiveTransfer {
-                upload_token: upload_token.clone(),
-                sender_name: offer.sender_name,
-                destination: offer.destination,
-                created: Instant::now(),
-                target: StagedTarget::Folder {
-                    dest_dir,
-                    root_name,
-                    staging_dir,
-                    items: slots,
-                },
-            };
-            state
-                .transfers
-                .lock()
-                .expect("transfers mutex")
-                .insert(transfer_id.clone(), transfer);
-            json_resp(
-                StatusCode::OK,
-                &OfferResponse::Accepted {
-                    transfer_id,
-                    upload_token,
-                },
-            )
-        }
+    match accept_offer_into_transfer(state, cfg, random_hex(16), offer) {
+        Ok(resp) => json_resp(StatusCode::OK, &resp),
+        Err(err) => err,
     }
 }
 
@@ -1104,6 +1562,19 @@ fn handle_commit(
                     transfer.destination.label()
                 )
             };
+            let now = expiry::now().unwrap_or(0);
+            for item in &saved {
+                state.record_received(RecentReceived {
+                    id: random_hex(8),
+                    timestamp: now,
+                    sender_name: transfer.sender_name.clone(),
+                    kind: OfferKind::Files,
+                    title: item.saved_as.clone(),
+                    path: Some(dest_dir.join(&item.saved_as).to_string_lossy().into_owned()),
+                    size: item.size,
+                    destination: transfer.destination.label().to_owned(),
+                });
+            }
             desktop::notify("Ferry · Received", &body);
             json_resp(
                 StatusCode::OK,
@@ -1149,6 +1620,17 @@ fn handle_commit(
                 expires,
             ) {
                 Ok((final_root, saved)) => {
+                    let total_size: u64 = saved.iter().map(|s| s.size).sum();
+                    state.record_received(RecentReceived {
+                        id: random_hex(8),
+                        timestamp: expiry::now().unwrap_or(0),
+                        sender_name: transfer.sender_name.clone(),
+                        kind: OfferKind::Folder,
+                        title: format!("{final_root}/ ({} files)", saved.len()),
+                        path: Some(dest_dir.join(&final_root).to_string_lossy().into_owned()),
+                        size: total_size,
+                        destination: transfer.destination.label().to_owned(),
+                    });
                     desktop::notify(
                         "Ferry · Folder received",
                         &format!(
@@ -1201,7 +1683,79 @@ fn handle_cancel(
     )
 }
 
-fn handle_transfer_status(state: &ServerState, transfer_id: &str) -> Response<Full<Bytes>> {
+fn handle_transfer_status(
+    state: &ServerState,
+    transfer_id: &str,
+    headers: &HeaderMap,
+) -> Response<Full<Bytes>> {
+    let token = headers
+        .get("x-ferry-upload-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let device_id = headers
+        .get("x-ferry-device-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    let now = expiry::now().unwrap_or(0);
+    {
+        let mut pending = state.pending_offers.lock().expect("pending mutex");
+        if let Some(entry) = pending.get_mut(transfer_id) {
+            let authorized = (!token.is_empty() && ct_eq_hex(&entry.status_token, token))
+                || (!entry.sender_device_id.is_empty() && entry.sender_device_id == device_id);
+            if !authorized {
+                return err_resp(
+                    StatusCode::FORBIDDEN,
+                    "Not authorized to poll this transfer",
+                );
+            }
+            if matches!(entry.state, PendingState::Pending) && entry.expires_at <= now {
+                entry.state = PendingState::Rejected;
+            }
+            let resp = match &entry.state {
+                PendingState::Pending => TransferStatusResponse {
+                    status: "pending".into(),
+                    upload_token: None,
+                    clipboard: None,
+                    saved_as: None,
+                    fleet_token: None,
+                },
+                PendingState::Accepted {
+                    upload_token,
+                    fleet_token,
+                } => TransferStatusResponse {
+                    status: "accepted".into(),
+                    upload_token: Some(upload_token.clone()),
+                    clipboard: None,
+                    saved_as: None,
+                    fleet_token: fleet_token.clone(),
+                },
+                PendingState::Completed {
+                    clipboard,
+                    saved_as,
+                    fleet_token,
+                } => TransferStatusResponse {
+                    status: "completed".into(),
+                    upload_token: None,
+                    clipboard: Some(*clipboard),
+                    saved_as: saved_as.clone(),
+                    fleet_token: fleet_token.clone(),
+                },
+                PendingState::Rejected => TransferStatusResponse {
+                    status: "rejected".into(),
+                    upload_token: None,
+                    clipboard: None,
+                    saved_as: None,
+                    fleet_token: None,
+                },
+            };
+            if !matches!(entry.state, PendingState::Pending) {
+                pending.remove(transfer_id);
+            }
+            return json_resp(StatusCode::OK, &resp);
+        }
+    }
+
     let transfers = state.transfers.lock().expect("transfers mutex");
     if transfers.contains_key(transfer_id) {
         json_resp(
@@ -1209,6 +1763,9 @@ fn handle_transfer_status(state: &ServerState, transfer_id: &str) -> Response<Fu
             &TransferStatusResponse {
                 status: "accepted".into(),
                 upload_token: None,
+                clipboard: None,
+                saved_as: None,
+                fleet_token: None,
             },
         )
     } else {

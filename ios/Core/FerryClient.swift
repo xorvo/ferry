@@ -7,21 +7,38 @@ public enum FerryClientError: LocalizedError {
     case missingCertFingerprint
     case protocolMismatch(UInt8)
     case fingerprintMismatch
+    case pairingRequired(String)
+    case declined
+    case approvalTimedOut
     case serverError(Int, String)
     case unexpectedResponse
     case hashMismatch(String)
 
     public var errorDescription: String? {
         switch self {
-        case .invalidURL: return "Invalid peer address"
-        case .missingCertFingerprint: return "Could not verify peer TLS certificate"
+        case .invalidURL: return "Invalid device address"
+        case .missingCertFingerprint: return "Could not verify device certificate"
         case .protocolMismatch(let v): return "Incompatible Ferry protocol version \(v)"
-        case .fingerprintMismatch: return "Peer TLS certificate fingerprint mismatch"
-        case .serverError(let code, let msg): return "Receiver (\(code)): \(msg)"
+        case .fingerprintMismatch: return "Device TLS certificate mismatch"
+        case .pairingRequired(let msg): return msg
+        case .declined: return "Transfer was declined by the receiver"
+        case .approvalTimedOut: return "Timed out waiting for the receiver to accept"
+        case .serverError(_, let msg): return msg
         case .unexpectedResponse: return "Unexpected response from receiver"
-        case .hashMismatch(let name): return "SHA-256 verification failed for \(name)"
+        case .hashMismatch(let name): return "Verification failed for \(name)"
         }
     }
+}
+
+public struct TextSendResult {
+    public let clipboard: Bool
+    public let savedAs: String?
+    public let receivedFleetToken: String?
+}
+
+public struct FilesSendResult {
+    public let saved: [SavedItem]
+    public let receivedFleetToken: String?
 }
 
 /// Captures the peer's leaf TLS certificate SHA-256 fingerprint for channel-bound auth
@@ -148,10 +165,16 @@ public final class FerryClient {
             throw FerryClientError.unexpectedResponse
         }
         guard (200...299).contains(http.statusCode) else {
+            let msg: String
             if let err = try? JSONDecoder().decode(ErrorResponse.self, from: data) {
-                throw FerryClientError.serverError(http.statusCode, err.error)
+                msg = err.error
+            } else {
+                msg = "HTTP \(http.statusCode)"
             }
-            throw FerryClientError.serverError(http.statusCode, "HTTP \(http.statusCode)")
+            if http.statusCode == 403 && (msg.lowercased().contains("fleet") || msg.lowercased().contains("paired")) {
+                throw FerryClientError.pairingRequired(msg)
+            }
+            throw FerryClientError.serverError(http.statusCode, msg)
         }
         return try JSONDecoder().decode(type, from: data)
     }
@@ -195,12 +218,44 @@ public final class FerryClient {
         return fp
     }
 
+    private func waitForApproval(
+        transferID: String,
+        statusToken: String?,
+        pollAfterMs: UInt64,
+        serverCertFP: String
+    ) async throws -> TransferStatusResponse {
+        let intervalNs = UInt64(min(2000, max(250, pollAfterMs))) * 1_000_000
+        let deadline = Date().addingTimeInterval(125)
+        let statusPath = "/v2/transfers/\(transferID)/status"
+        while true {
+            try await Task.sleep(nanoseconds: intervalNs)
+            var req = URLRequest(url: try makeURL(statusPath))
+            req.httpMethod = "GET"
+            applyAuth(to: &req, method: "GET", path: statusPath, serverCertFP: serverCertFP, uploadToken: statusToken)
+            let (data, resp) = try await session.data(for: req)
+            let status = try decodeOrThrow(TransferStatusResponse.self, data: data, response: resp)
+            switch status.status {
+            case "pending":
+                if Date() >= deadline {
+                    throw FerryClientError.approvalTimedOut
+                }
+            case "accepted", "completed":
+                return status
+            case "rejected":
+                throw FerryClientError.declined
+            default:
+                throw FerryClientError.unexpectedResponse
+            }
+        }
+    }
+
     public func sendText(
         senderName: String,
         text: String,
         destination: FerryDestination = .inbox,
-        save: Bool = false
-    ) async throws -> (clipboard: Bool, savedAs: String?) {
+        save: Bool = false,
+        onWaitingForApproval: (() -> Void)? = nil
+    ) async throws -> TextSendResult {
         let fp = try await ensureCertFP()
         let offer = OfferRequest(
             senderName: senderName,
@@ -217,18 +272,33 @@ public final class FerryClient {
 
         let (data, resp) = try await session.data(for: req)
         let result = try decodeOrThrow(OfferResponse.self, data: data, response: resp)
-        guard result.status == "completed" else {
-            throw FerryClientError.serverError(403, "Receiver requires approval (\(result.status))")
+        if result.status == "completed" {
+            return TextSendResult(clipboard: result.clipboard ?? false, savedAs: result.savedAs, receivedFleetToken: nil)
         }
-        return (result.clipboard ?? false, result.savedAs)
+        if result.status == "pending", let tid = result.transferID {
+            onWaitingForApproval?()
+            let approved = try await waitForApproval(
+                transferID: tid,
+                statusToken: result.statusToken,
+                pollAfterMs: result.pollAfterMs ?? 500,
+                serverCertFP: fp
+            )
+            return TextSendResult(
+                clipboard: approved.clipboard ?? false,
+                savedAs: approved.savedAs,
+                receivedFleetToken: approved.fleetToken
+            )
+        }
+        throw FerryClientError.serverError(403, "Transfer could not be completed")
     }
 
     public func sendFiles(
         senderName: String,
         files: [FerryUploadFile],
         destination: FerryDestination = .inbox,
+        onWaitingForApproval: (() -> Void)? = nil,
         onProgress: ((TransferProgress) -> Void)? = nil
-    ) async throws -> [SavedItem] {
+    ) async throws -> FilesSendResult {
         let fp = try await ensureCertFP()
         let totalBytes = files.reduce(Int64(0)) { $0 + Int64($1.size) }
         let offer = OfferRequest(
@@ -246,10 +316,30 @@ public final class FerryClient {
 
         let (offerData, offerResp) = try await session.data(for: offerReq)
         let accepted = try decodeOrThrow(OfferResponse.self, data: offerData, response: offerResp)
-        guard accepted.status == "accepted",
-              let transferID = accepted.transferID,
-              let uploadToken = accepted.uploadToken else {
-            throw FerryClientError.serverError(403, "Transfer not accepted (\(accepted.status))")
+
+        let transferID: String
+        let uploadToken: String
+        var receivedFleetToken: String?
+
+        if accepted.status == "accepted", let tid = accepted.transferID, let tok = accepted.uploadToken {
+            transferID = tid
+            uploadToken = tok
+        } else if accepted.status == "pending", let tid = accepted.transferID {
+            onWaitingForApproval?()
+            let approved = try await waitForApproval(
+                transferID: tid,
+                statusToken: accepted.statusToken,
+                pollAfterMs: accepted.pollAfterMs ?? 500,
+                serverCertFP: fp
+            )
+            guard let tok = approved.uploadToken else {
+                throw FerryClientError.unexpectedResponse
+            }
+            transferID = tid
+            uploadToken = tok
+            receivedFleetToken = approved.fleetToken
+        } else {
+            throw FerryClientError.serverError(403, "Transfer was not accepted")
         }
 
         var committedItems: [CommitItem] = []
@@ -311,7 +401,7 @@ public final class FerryClient {
 
         let (commitData, commitResp) = try await session.data(for: commitReq)
         let commit = try decodeOrThrow(CommitResponse.self, data: commitData, response: commitResp)
-        return commit.saved
+        return FilesSendResult(saved: commit.saved, receivedFleetToken: receivedFleetToken)
     }
 
     public func joinViaPin(myName: String, pin: String) async throws -> FleetKey {

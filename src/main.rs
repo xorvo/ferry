@@ -10,7 +10,7 @@ use ferry::{
         Config, DEFAULT_PORT, Destination, INBOX, Lifetime, MAX_FOLDERS, MAX_TEXT_BYTES, Policy,
     },
     picker,
-    protocol::{ControlRequest, ControlResponse},
+    protocol::{ControlRequest, ControlResponse, OfferDecision},
     server::{self, DaemonOptions},
 };
 use std::{
@@ -126,8 +126,23 @@ enum Command {
     Allow { name: String, directory: PathBuf },
     /// Stop accepting a named destination on this receiver.
     Disallow { name: String },
-    /// View or set receive policy (fleet-only, open, ask).
+    /// View or set receive policy (ask, fleet-only, open).
     Policy { mode: Option<Policy> },
+    /// List incoming transfers waiting for approval (ask mode).
+    Pending,
+    /// Accept a pending incoming transfer by ID (optionally trusting the sender).
+    Accept {
+        /// Transfer ID (or prefix) from 'ferry pending'.
+        id: String,
+        /// Also add this sender to your trusted devices (auto-accept future sends).
+        #[arg(long)]
+        trust: bool,
+    },
+    /// Decline a pending incoming transfer by ID.
+    Decline {
+        /// Transfer ID (or prefix) from 'ferry pending'.
+        id: String,
+    },
     /// Set your default destination when sending to a specific device.
     SetDefault {
         device: String,
@@ -218,6 +233,7 @@ async fn resolve_target(
             ReachVia::Lan
         },
         fleet_verified: verified,
+        policy: info.policy,
         inviting: info.inviting,
         online: true,
         folders: info.folders,
@@ -228,6 +244,41 @@ async fn resolve_target(
 
 async fn notify_daemon_reload() {
     let _ = server::send_control(ControlRequest::Reload).await;
+}
+
+async fn resolve_pending_id(prefix: &str) -> Result<String> {
+    if let Ok(ControlResponse::State(snap)) =
+        server::send_control(ControlRequest::GetState { gui_client: false }).await
+    {
+        let matches: Vec<_> = snap
+            .pending_offers
+            .iter()
+            .filter(|p| p.transfer_id == prefix || p.transfer_id.starts_with(prefix))
+            .collect();
+        if matches.len() == 1 {
+            return Ok(matches[0].transfer_id.clone());
+        }
+        if matches.len() > 1 {
+            bail!("Multiple pending transfers match '{prefix}'. Use a longer ID prefix.");
+        }
+    }
+    Ok(prefix.to_owned())
+}
+
+async fn maybe_save_trusted_fleet(token: Option<&str>, peer_name: &str) {
+    let Some(tok) = token else { return };
+    let Ok(fk) = FleetKey::from_token(tok) else {
+        return;
+    };
+    if Config::edit(|c| {
+        c.fleet_key = Some(fk.to_hex());
+        Ok(())
+    })
+    .is_ok()
+    {
+        notify_daemon_reload().await;
+        println!("Trusted by {peer_name} — future transfers will auto-accept.");
+    }
 }
 
 async fn run_send_text(
@@ -280,8 +331,8 @@ async fn run_send_text(
         Duration::from_secs(5),
     )
     .await?;
-    let (clipboard, saved_as) = conn.send_text(&cfg.name, text, dest, save).await?;
-    match (clipboard, saved_as) {
+    let res = conn.send_text(&cfg.name, text, dest, save).await?;
+    match (res.clipboard, res.saved_as) {
         (true, Some(file)) => println!(
             "Sent text → {} · copied to clipboard & saved as {file}",
             peer.name
@@ -290,6 +341,7 @@ async fn run_send_text(
         (false, Some(file)) => println!("Sent text → {} · saved as {file}", peer.name),
         (false, None) => println!("Sent text → {}", peer.name),
     }
+    maybe_save_trusted_fleet(res.received_fleet_token.as_deref(), &peer.name).await;
     Ok(())
 }
 
@@ -511,9 +563,17 @@ async fn run(command: Option<Command>) -> Result<()> {
                 } else {
                     format!("online · {} ({})", p.via.label(), p.addr.ip())
                 };
-                let trust = if p.fleet_verified { "●" } else { "○" };
+                let (trust, access) = if p.fleet_verified {
+                    ("●", "auto-accept")
+                } else {
+                    match p.policy {
+                        Policy::Ask => ("○", "asks to accept"),
+                        Policy::Open => ("○", "open"),
+                        Policy::FleetOnly => ("⊘", "pairing required"),
+                    }
+                };
                 println!(
-                    "{trust} {} [{}] · default {} · {}{} · {}",
+                    "{trust} {} [{}] · {access} · default {} · {}{} · {}",
                     p.name,
                     p.platform,
                     p.default_dest.label(),
@@ -596,9 +656,10 @@ async fn run(command: Option<Command>) -> Result<()> {
             )
             .await?;
             let total_bytes = payload.total_bytes;
-            let saved = conn
+            let res = conn
                 .send_payload(&cfg.name, payload, dest.clone(), true)
                 .await?;
+            let saved = res.saved;
             if saved.len() == 1 {
                 let item = &saved[0];
                 println!(
@@ -617,6 +678,7 @@ async fn run(command: Option<Command>) -> Result<()> {
                     dest.label()
                 );
             }
+            maybe_save_trusted_fleet(res.received_fleet_token.as_deref(), &peer.name).await;
         }
         Command::Clip {
             to,
@@ -661,10 +723,72 @@ async fn run(command: Option<Command>) -> Result<()> {
                     cfg.policy = p;
                     Ok(())
                 })?;
+                notify_daemon_reload().await;
                 println!("Receive policy set to {}", p.label());
             } else {
                 let cfg = Config::read()?;
                 println!("Receive policy: {}", cfg.policy.label());
+            }
+        }
+        Command::Pending => {
+            match server::send_control(ControlRequest::GetState { gui_client: false }).await? {
+                ControlResponse::State(snap) => {
+                    if snap.pending_offers.is_empty() {
+                        println!("No pending incoming transfers.");
+                    } else {
+                        for p in snap.pending_offers {
+                            println!(
+                                "{}  from {}  {}  → {}",
+                                &p.transfer_id[..12.min(p.transfer_id.len())],
+                                p.sender_name,
+                                p.summary,
+                                p.destination
+                            );
+                        }
+                    }
+                }
+                ControlResponse::Error { message } => bail!("{message}"),
+                _ => bail!("Unexpected daemon response"),
+            }
+        }
+        Command::Accept { id, trust } => {
+            let full_id = resolve_pending_id(&id).await?;
+            let decision = if trust {
+                OfferDecision::AcceptAndTrust
+            } else {
+                OfferDecision::Accept
+            };
+            match server::send_control(ControlRequest::RespondOffer {
+                transfer_id: full_id,
+                decision,
+            })
+            .await?
+            {
+                ControlResponse::OfferResolved { .. } => {
+                    println!(
+                        "{}",
+                        if trust {
+                            "Accepted and added sender to My Devices."
+                        } else {
+                            "Accepted transfer."
+                        }
+                    );
+                }
+                ControlResponse::Error { message } => bail!("{message}"),
+                _ => bail!("Unexpected daemon response"),
+            }
+        }
+        Command::Decline { id } => {
+            let full_id = resolve_pending_id(&id).await?;
+            match server::send_control(ControlRequest::RespondOffer {
+                transfer_id: full_id,
+                decision: OfferDecision::Decline,
+            })
+            .await?
+            {
+                ControlResponse::OfferResolved { .. } => println!("Declined transfer."),
+                ControlResponse::Error { message } => bail!("{message}"),
+                _ => bail!("Unexpected daemon response"),
             }
         }
         Command::SetDefault { device, choice } => {

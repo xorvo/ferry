@@ -147,10 +147,25 @@ impl Picker<'_> {
                 )
             } else {
                 let p = &self.peers[i];
-                let trust = if p.fleet_verified { "●" } else { "○" };
+                let trust = if p.fleet_verified {
+                    "●"
+                } else if p.policy == crate::model::Policy::FleetOnly {
+                    "⊘"
+                } else {
+                    "○"
+                };
+                let access = if p.fleet_verified {
+                    p.default_dest.label().to_owned()
+                } else {
+                    match p.policy {
+                        crate::model::Policy::Ask => "asks to accept".to_owned(),
+                        crate::model::Policy::Open => p.default_dest.label().to_owned(),
+                        crate::model::Policy::FleetOnly => "pairing required".to_owned(),
+                    }
+                };
                 (
                     format!("{trust} {}", p.name),
-                    p.default_dest.label().to_owned(),
+                    access,
                     format!("{} · {}", p.via.label(), p.addr.ip()),
                 )
             };
@@ -260,6 +275,7 @@ mod tests {
             addr: "192.168.50.117:7337".parse().unwrap(),
             via: ReachVia::Lan,
             fleet_verified: true,
+            policy: crate::model::Policy::Ask,
             inviting: false,
             online: true,
             folders: vec!["Inbox".into(), "Travel".into()],

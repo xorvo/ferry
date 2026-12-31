@@ -159,6 +159,7 @@ public final class FerryDiscovery: ObservableObject {
                         port: cand.port,
                         via: cand.via,
                         fleetVerified: verified,
+                        policy: info.policy,
                         inviting: info.inviting ?? false,
                         online: true,
                         folders: info.folders,
@@ -196,6 +197,7 @@ public final class FerryDiscovery: ObservableObject {
                     port: p,
                     via: .cached,
                     fleetVerified: true,
+                    policy: .ask,
                     inviting: false,
                     online: false,
                     folders: cached.folders.isEmpty ? ["Inbox"] : cached.folders,
@@ -207,6 +209,7 @@ public final class FerryDiscovery: ObservableObject {
         let sorted = byDevice.values.sorted { a, b in
             if a.online != b.online { return a.online }
             if a.fleetVerified != b.fleetVerified { return a.fleetVerified }
+            if a.canSend != b.canSend { return a.canSend }
             if a.via != b.via { return a.via < b.via }
             return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
         }

@@ -14,6 +14,7 @@ public final class FerryServer: ObservableObject {
     @Published public private(set) var inviteExpiresAt: Date?
     @Published public private(set) var statusMessage: String = "Stopped"
     @Published public private(set) var lastError: String?
+    @Published public private(set) var pendingOffers: [PendingIncomingOffer] = []
 
     private let store: FerryStore
     private var listener: NWListener?
@@ -33,7 +34,11 @@ public final class FerryServer: ObservableObject {
         do {
             let tlsID = try X509IdentityManager.loadOrCreate(deviceID: store.deviceID)
             self.certFP = tlsID.certFP
-            engine.configure(store: store, certFP: tlsID.certFP)
+            engine.configure(store: store, certFP: tlsID.certFP) { [weak self] offers in
+                Task { @MainActor [weak self] in
+                    self?.pendingOffers = offers
+                }
+            }
 
             let tlsOptions = NWProtocolTLS.Options()
             if let secID = sec_identity_create(tlsID.identity) {
@@ -112,12 +117,19 @@ public final class FerryServer: ObservableObject {
     }
 
     public func openInvite(minutes: Int = 5) {
-        guard store.fleetKey != nil else { return }
+        guard store.ensureFleetKey() != nil else { return }
         let ttl = TimeInterval(max(1, min(30, minutes)) * 60)
         let pin = engine.openInvite(ttl: ttl)
         activeInvitePin = pin
         inviteExpiresAt = Date().addingTimeInterval(ttl)
         refreshBonjour()
+    }
+
+    public func respondToOffer(id: String, decision: OfferDecision) {
+        engine.resolvePendingOffer(transferID: id, decision: decision)
+        if decision == .acceptAndTrust {
+            refreshBonjour()
+        }
     }
 
     public func closeInvite() {
@@ -142,6 +154,7 @@ public final class FerryServer: ObservableObject {
         txt["id"] = store.deviceID
         txt["name"] = store.deviceName
         txt["platform"] = "ios"
+        txt["p"] = store.policy.rawValue
         if let fk = store.fleetKey {
             txt["fleet"] = fk.fleetIDPrefix
         }
@@ -186,6 +199,7 @@ private final class ServerEngine {
     private let lock = NSLock()
     private weak var store: FerryStore?
     private var certFP: String = ""
+    private var onPendingChanged: (([PendingIncomingOffer]) -> Void)?
 
     private struct StagedSlot {
         let requested: String
@@ -206,6 +220,24 @@ private final class ServerEngine {
         let created: Date
     }
 
+    private enum PendingOfferState {
+        case pending
+        case accepted(uploadToken: String, fleetToken: String?)
+        case completed(clipboard: Bool, savedAs: String?, fleetToken: String?)
+        case rejected
+    }
+
+    private struct PendingOfferEntry {
+        let statusToken: String
+        let senderDeviceID: String
+        let offer: OfferRequest
+        let summary: String
+        let totalBytes: UInt64
+        let createdAt: Date
+        let expiresAt: Date
+        var state: PendingOfferState
+    }
+
     private struct JoinSession {
         let shared: Data
         let salt: Data
@@ -220,13 +252,36 @@ private final class ServerEngine {
     }
 
     private var transfers: [String: ActiveTransfer] = [:]
+    private var pendingOffers: [String: PendingOfferEntry] = [:]
     private var invite: ActiveInvite?
 
-    func configure(store: FerryStore, certFP: String) {
+    func configure(store: FerryStore, certFP: String, onPendingChanged: @escaping ([PendingIncomingOffer]) -> Void) {
         lock.lock()
         self.store = store
         self.certFP = certFP
+        self.onPendingChanged = onPendingChanged
         lock.unlock()
+    }
+
+    private func notifyPendingChangedLocked() {
+        let now = Date()
+        let active: [PendingIncomingOffer] = pendingOffers.compactMap { tid, entry in
+            guard case .pending = entry.state, entry.expiresAt > now else { return nil }
+            return PendingIncomingOffer(
+                id: tid,
+                senderName: entry.offer.senderName,
+                senderDeviceID: entry.senderDeviceID,
+                kind: entry.offer.kind,
+                summary: entry.summary,
+                destinationLabel: entry.offer.destination.label,
+                totalBytes: entry.totalBytes,
+                createdAt: entry.createdAt
+            )
+        }.sorted { $0.createdAt < $1.createdAt }
+        let cb = onPendingChanged
+        DispatchQueue.main.async {
+            cb?(active)
+        }
     }
 
     func openInvite(ttl: TimeInterval) -> String {
@@ -374,17 +429,32 @@ private final class ServerEngine {
         }
 
         let auth = checkAuth(method: method, path: path, headers: headers)
-        if let err = enforcePolicy(auth) { return err }
+        if case .rejected(let resp) = auth { return resp }
 
         if method == "POST" && path == "/v2/offers" {
             guard let offer = try? JSONDecoder().decode(OfferRequest.self, from: body) else {
                 return .error(400, "Invalid offer JSON")
             }
-            return handleOffer(offer)
+            guard let store else { return .error(500, "Store unavailable") }
+            if case .fleet = auth {
+                return handleOffer(offer, transferID: FerryCrypto.randomHex(16))
+            }
+            switch store.state.policy {
+            case .open:
+                return handleOffer(offer, transferID: FerryCrypto.randomHex(16))
+            case .ask:
+                let senderID = headers["x-ferry-device-id"] ?? ""
+                return handlePendingOffer(offer, senderDeviceID: senderID)
+            case .fleetOnly:
+                return .error(403, "This device only accepts paired devices. Pair once or switch receive policy to Ask.")
+            }
         }
 
         if path.hasPrefix("/v2/transfers/") {
             let rest = path.dropFirst("/v2/transfers/".count).split(separator: "/").map(String.init)
+            if method == "GET" && rest.count == 2 && rest[1] == "status" {
+                return handleTransferStatus(transferID: rest[0], headers: headers)
+            }
             if method == "POST" && rest.count == 2 && rest[1] == "commit" {
                 guard let req = try? JSONDecoder().decode(CommitRequest.self, from: body) else {
                     return .error(400, "Invalid commit JSON")
@@ -407,7 +477,7 @@ private final class ServerEngine {
 
     func prepareItemUpload(path: String, headers: [String: String]) -> Result<UploadPrep, HTTPResponse> {
         let auth = checkAuth(method: "PUT", path: path, headers: headers)
-        if let err = enforcePolicy(auth) { return .failure(err) }
+        if case .rejected(let resp) = auth { return .failure(resp) }
 
         let rest = path.dropFirst("/v2/transfers/".count).split(separator: "/").map(String.init)
         guard rest.count == 3, rest[1] == "items", let idx = Int(rest[2]) else {
@@ -498,7 +568,186 @@ private final class ServerEngine {
         return .json(200, info)
     }
 
-    private func handleOffer(_ offer: OfferRequest) -> HTTPResponse {
+    private func summarizeOffer(_ offer: OfferRequest) -> (summary: String, totalBytes: UInt64) {
+        switch offer.kind {
+        case .text:
+            let text = offer.text ?? ""
+            let preview = String(text.split(separator: "\n").first ?? Substring(text.prefix(60)))
+            let label = preview.isEmpty ? "Text (\(FerryValidation.humanBytes(UInt64(text.utf8.count))))" : "“\(preview)”"
+            return (label, UInt64(text.utf8.count))
+        case .files:
+            let total = offer.items.reduce(UInt64(0)) { $0 + $1.size }
+            if offer.items.count == 1, let first = offer.items.first {
+                return ("\(first.path) (\(FerryValidation.humanBytes(total)))", total)
+            } else if let first = offer.items.first {
+                return ("\(first.path) + \(offer.items.count - 1) more (\(FerryValidation.humanBytes(total)))", total)
+            }
+            return ("Files", total)
+        case .folder:
+            let total = offer.items.reduce(UInt64(0)) { $0 + $1.size }
+            let root = offer.rootName ?? "Folder"
+            return ("\(root)/ (\(offer.items.count) files, \(FerryValidation.humanBytes(total)))", total)
+        }
+    }
+
+    private func handlePendingOffer(_ offer: OfferRequest, senderDeviceID: String) -> HTTPResponse {
+        switch offer.destination {
+        case .folder(let name):
+            guard name == "Inbox" else {
+                return .error(400, "Folder '\(name)' is not available on iOS")
+            }
+        case .temporary:
+            break
+        }
+        switch offer.kind {
+        case .text:
+            guard let text = offer.text, text.utf8.count <= FerryConstants.maxTextBytes else {
+                return .error(400, "Invalid or oversized text payload")
+            }
+        case .files:
+            guard !offer.items.isEmpty, offer.items.count <= 10_000 else {
+                return .error(400, "Invalid item count")
+            }
+            for item in offer.items {
+                guard FerryValidation.isValidFilename(item.path) else {
+                    return .error(400, "Invalid filename: \(item.path)")
+                }
+            }
+        case .folder:
+            guard let rootName = offer.rootName, FerryValidation.isValidFilename(rootName) else {
+                return .error(400, "Invalid folder root_name")
+            }
+            for empty in offer.emptyDirs {
+                guard FerryValidation.isValidRelPath(empty) else {
+                    return .error(400, "Invalid directory path: \(empty)")
+                }
+            }
+            for item in offer.items {
+                guard FerryValidation.isValidRelPath(item.path) else {
+                    return .error(400, "Invalid relative path: \(item.path)")
+                }
+            }
+        }
+
+        let tid = FerryCrypto.randomHex(16)
+        let statusToken = FerryCrypto.randomHex(16)
+        let (summary, totalBytes) = summarizeOffer(offer)
+        let now = Date()
+        lock.lock()
+        pendingOffers[tid] = PendingOfferEntry(
+            statusToken: statusToken,
+            senderDeviceID: senderDeviceID,
+            offer: offer,
+            summary: summary,
+            totalBytes: totalBytes,
+            createdAt: now,
+            expiresAt: now.addingTimeInterval(120),
+            state: .pending
+        )
+        notifyPendingChangedLocked()
+        lock.unlock()
+
+        return .json(200, OfferResponse(
+            status: "pending",
+            transferID: tid,
+            uploadToken: nil,
+            clipboard: nil,
+            savedAs: nil,
+            pollAfterMs: 500,
+            statusToken: statusToken
+        ))
+    }
+
+    func resolvePendingOffer(transferID: String, decision: OfferDecision) {
+        lock.lock()
+        guard var entry = pendingOffers[transferID], case .pending = entry.state else {
+            lock.unlock()
+            return
+        }
+        if decision == .decline {
+            entry.state = .rejected
+            pendingOffers[transferID] = entry
+            notifyPendingChangedLocked()
+            lock.unlock()
+            return
+        }
+        let offer = entry.offer
+        lock.unlock()
+
+        var fleetToken: String?
+        if decision == .acceptAndTrust, let store {
+            fleetToken = store.ensureFleetKey()?.token
+        }
+
+        let resp = handleOffer(offer, transferID: transferID)
+        let nextState: PendingOfferState
+        if resp.status == 200, let parsed = try? JSONDecoder().decode(OfferResponse.self, from: resp.body) {
+            if parsed.status == "accepted", let tok = parsed.uploadToken {
+                nextState = .accepted(uploadToken: tok, fleetToken: fleetToken)
+            } else if parsed.status == "completed" {
+                nextState = .completed(clipboard: parsed.clipboard ?? false, savedAs: parsed.savedAs, fleetToken: fleetToken)
+            } else {
+                nextState = .rejected
+            }
+        } else {
+            nextState = .rejected
+        }
+
+        lock.lock()
+        if var cur = pendingOffers[transferID], case .pending = cur.state {
+            cur.state = nextState
+            pendingOffers[transferID] = cur
+        }
+        notifyPendingChangedLocked()
+        lock.unlock()
+    }
+
+    private func handleTransferStatus(transferID: String, headers: [String: String]) -> HTTPResponse {
+        let token = headers["x-ferry-upload-token"] ?? ""
+        let devID = headers["x-ferry-device-id"] ?? ""
+        let now = Date()
+
+        lock.lock()
+        if var entry = pendingOffers[transferID] {
+            let authorized = (!token.isEmpty && FerryCrypto.constantTimeEqualHex(entry.statusToken, token))
+                || (!entry.senderDeviceID.isEmpty && entry.senderDeviceID == devID)
+            guard authorized else {
+                lock.unlock()
+                return .error(403, "Not authorized to poll this transfer")
+            }
+            if case .pending = entry.state, entry.expiresAt <= now {
+                entry.state = .rejected
+                pendingOffers[transferID] = entry
+                notifyPendingChangedLocked()
+            }
+            let out: TransferStatusResponse
+            var shouldRemove = true
+            switch entry.state {
+            case .pending:
+                out = TransferStatusResponse(status: "pending")
+                shouldRemove = false
+            case .accepted(let uploadToken, let fleetToken):
+                out = TransferStatusResponse(status: "accepted", uploadToken: uploadToken, fleetToken: fleetToken)
+            case .completed(let clipboard, let savedAs, let fleetToken):
+                out = TransferStatusResponse(status: "completed", clipboard: clipboard, savedAs: savedAs, fleetToken: fleetToken)
+            case .rejected:
+                out = TransferStatusResponse(status: "rejected")
+            }
+            if shouldRemove {
+                pendingOffers.removeValue(forKey: transferID)
+            }
+            lock.unlock()
+            return .json(200, out)
+        }
+        let active = transfers[transferID] != nil
+        lock.unlock()
+        if active {
+            return .json(200, TransferStatusResponse(status: "accepted"))
+        }
+        return .error(404, "Transfer not found")
+    }
+
+    private func handleOffer(_ offer: OfferRequest, transferID tid: String) -> HTTPResponse {
         guard let store else { return .error(500, "Store unavailable") }
         let destDir: URL
         let isTemp: Bool
@@ -555,7 +804,8 @@ private final class ServerEngine {
                 uploadToken: nil,
                 clipboard: true,
                 savedAs: savedAs,
-                pollAfterMs: nil
+                pollAfterMs: nil,
+                statusToken: nil
             ))
 
         case .files:
@@ -569,7 +819,6 @@ private final class ServerEngine {
                 }
                 slots.append(StagedSlot(requested: item.path, expectedSize: item.size, stagedURL: nil, sha256: nil))
             }
-            let tid = FerryCrypto.randomHex(16)
             let tok = FerryCrypto.randomHex(16)
             lock.lock()
             transfers[tid] = ActiveTransfer(
@@ -590,14 +839,14 @@ private final class ServerEngine {
                 uploadToken: tok,
                 clipboard: nil,
                 savedAs: nil,
-                pollAfterMs: nil
+                pollAfterMs: nil,
+                statusToken: nil
             ))
 
         case .folder:
             guard let rootName = offer.rootName, FerryValidation.isValidFilename(rootName) else {
                 return .error(400, "Invalid folder root_name")
             }
-            let tid = FerryCrypto.randomHex(16)
             let tok = FerryCrypto.randomHex(16)
             let stagingDir = destDir.appendingPathComponent(".ferry-dir-\(tid)", isDirectory: true)
             do {
@@ -643,7 +892,8 @@ private final class ServerEngine {
                 uploadToken: tok,
                 clipboard: nil,
                 savedAs: nil,
-                pollAfterMs: nil
+                pollAfterMs: nil,
+                statusToken: nil
             ))
         }
     }

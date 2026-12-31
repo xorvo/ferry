@@ -66,6 +66,8 @@ pub enum OfferResponse {
     Pending {
         transfer_id: String,
         poll_after_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status_token: Option<String>,
     },
 }
 
@@ -105,8 +107,14 @@ pub struct CommitResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferStatusResponse {
     pub status: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upload_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_as: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,14 +150,83 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
-/// Local CLI <-> daemon control protocol over ~/.config/ferry/control.sock
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OfferDecision {
+    Accept,
+    AcceptAndTrust,
+    Decline,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingOfferSummary {
+    pub transfer_id: String,
+    pub sender_device_id: String,
+    pub sender_name: String,
+    pub kind: OfferKind,
+    pub summary: String,
+    pub destination: String,
+    pub item_count: usize,
+    pub total_bytes: u64,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentReceived {
+    pub id: String,
+    pub timestamp: u64,
+    pub sender_name: String,
+    pub kind: OfferKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub size: u64,
+    pub destination: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonStateSnapshot {
+    pub device_id: String,
+    pub name: String,
+    pub port: u16,
+    pub policy: Policy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_invite_pin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_expires_at: Option<u64>,
+    pub local_ips: Vec<String>,
+    pub folders: Vec<String>,
+    pub inbox_path: String,
+    pub pending_offers: Vec<PendingOfferSummary>,
+    pub recent_received: Vec<RecentReceived>,
+}
+
+/// Local CLI / Menu Bar <-> daemon control protocol over ~/.config/ferry/control.sock
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ControlRequest {
     Ping,
-    OpenInvite { ttl_secs: u64 },
+    OpenInvite {
+        ttl_secs: u64,
+    },
     CloseInvite,
     Reload,
+    GetState {
+        #[serde(default)]
+        gui_client: bool,
+    },
+    RespondOffer {
+        transfer_id: String,
+        decision: OfferDecision,
+    },
+    SetPolicy {
+        policy: Policy,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +240,13 @@ pub enum ControlResponse {
         pin: String,
         expires_at: u64,
         port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fleet_token: Option<String>,
+    },
+    State(Box<DaemonStateSnapshot>),
+    OfferResolved {
+        transfer_id: String,
+        decision: OfferDecision,
     },
     Error {
         message: String,

@@ -9,18 +9,63 @@ public enum FerryConstants {
 }
 
 public enum FerryPolicy: String, Codable, CaseIterable, Identifiable {
+    case ask = "ask"
     case fleetOnly = "fleet_only"
     case open = "open"
-    case ask = "ask"
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .fleetOnly: return "Fleet Only"
-        case .open: return "Open (LAN/Tailscale)"
-        case .ask: return "Ask (Coming Soon)"
+        case .ask: return "Ask (Auto-accept My Devices)"
+        case .fleetOnly: return "Paired Devices Only"
+        case .open: return "Open (LAN / Tailscale)"
         }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .ask: return "Ask"
+        case .fleetOnly: return "Paired Only"
+        case .open: return "Open"
+        }
+    }
+}
+
+public enum OfferDecision: String, Codable {
+    case accept
+    case acceptAndTrust = "accept_and_trust"
+    case decline
+}
+
+public struct PendingIncomingOffer: Identifiable, Equatable {
+    public let id: String
+    public let senderName: String
+    public let senderDeviceID: String
+    public let kind: OfferKind
+    public let summary: String
+    public let destinationLabel: String
+    public let totalBytes: UInt64
+    public let createdAt: Date
+
+    public init(
+        id: String,
+        senderName: String,
+        senderDeviceID: String,
+        kind: OfferKind,
+        summary: String,
+        destinationLabel: String,
+        totalBytes: UInt64,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.senderName = senderName
+        self.senderDeviceID = senderDeviceID
+        self.kind = kind
+        self.summary = summary
+        self.destinationLabel = destinationLabel
+        self.totalBytes = totalBytes
+        self.createdAt = createdAt
     }
 }
 
@@ -186,6 +231,7 @@ public struct OfferResponse: Codable {
     public let clipboard: Bool?
     public let savedAs: String?
     public let pollAfterMs: UInt64?
+    public let statusToken: String?
 
     enum CodingKeys: String, CodingKey {
         case status
@@ -194,6 +240,37 @@ public struct OfferResponse: Codable {
         case clipboard
         case savedAs = "saved_as"
         case pollAfterMs = "poll_after_ms"
+        case statusToken = "status_token"
+    }
+}
+
+public struct TransferStatusResponse: Codable {
+    public let status: String
+    public let uploadToken: String?
+    public let clipboard: Bool?
+    public let savedAs: String?
+    public let fleetToken: String?
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case uploadToken = "upload_token"
+        case clipboard
+        case savedAs = "saved_as"
+        case fleetToken = "fleet_token"
+    }
+
+    public init(
+        status: String,
+        uploadToken: String? = nil,
+        clipboard: Bool? = nil,
+        savedAs: String? = nil,
+        fleetToken: String? = nil
+    ) {
+        self.status = status
+        self.uploadToken = uploadToken
+        self.clipboard = clipboard
+        self.savedAs = savedAs
+        self.fleetToken = fleetToken
     }
 }
 
@@ -308,6 +385,22 @@ public enum ReachVia: Int, Codable, Comparable {
     }
 }
 
+public enum PeerAccessState: Equatable {
+    case trusted
+    case askRequired
+    case open
+    case locked
+
+    public var label: String {
+        switch self {
+        case .trusted: return "Auto-accept"
+        case .askRequired: return "Asks to accept"
+        case .open: return "Open"
+        case .locked: return "Pairing required"
+        }
+    }
+}
+
 public struct FerryPeer: Identifiable, Equatable {
     public let deviceID: String
     public let name: String
@@ -316,12 +409,26 @@ public struct FerryPeer: Identifiable, Equatable {
     public let port: UInt16
     public let via: ReachVia
     public let fleetVerified: Bool
+    public let policy: FerryPolicy
     public let inviting: Bool
     public let online: Bool
     public let folders: [String]
     public let temporary: Bool
 
     public var id: String { deviceID }
+
+    public var accessState: PeerAccessState {
+        if fleetVerified { return .trusted }
+        switch policy {
+        case .ask: return .askRequired
+        case .open: return .open
+        case .fleetOnly: return .locked
+        }
+    }
+
+    public var canSend: Bool {
+        online && accessState != .locked
+    }
 
     public var options: [FerryDestination] {
         var list = folders.map { FerryDestination.folder($0) }

@@ -2,7 +2,7 @@ use crate::{
     client::ClientConn,
     crypto::{FleetKey, Identity},
     expiry,
-    model::{CachedPeer, Config, DEFAULT_PORT, Destination, PeerCache, platform_name},
+    model::{CachedPeer, Config, DEFAULT_PORT, Destination, PeerCache, Policy, platform_name},
     protocol::InfoResponse,
 };
 use anyhow::Result;
@@ -41,6 +41,7 @@ pub struct DiscoveredPeer {
     pub addr: SocketAddr,
     pub via: ReachVia,
     pub fleet_verified: bool,
+    pub policy: Policy,
     pub inviting: bool,
     pub online: bool,
     pub folders: Vec<String>,
@@ -107,6 +108,7 @@ impl MdnsAdvertiser {
         name: &str,
         port: u16,
         fleet_id_prefix: Option<&str>,
+        policy: Policy,
         inviting: bool,
     ) -> Result<Self> {
         let daemon = ServiceDaemon::new()?;
@@ -132,6 +134,7 @@ impl MdnsAdvertiser {
         props.insert("id".into(), device_id.to_owned());
         props.insert("name".into(), name.to_owned());
         props.insert("platform".into(), platform_name().to_owned());
+        props.insert("p".into(), policy.wire_name().to_owned());
         if let Some(fid) = fleet_id_prefix {
             props.insert("fleet".into(), fid.to_owned());
         }
@@ -158,7 +161,13 @@ impl MdnsAdvertiser {
         })
     }
 
-    pub fn update(&self, name: &str, fleet_id_prefix: Option<&str>, inviting: bool) {
+    pub fn update(
+        &self,
+        name: &str,
+        fleet_id_prefix: Option<&str>,
+        policy: Policy,
+        inviting: bool,
+    ) {
         let ips: Vec<IpAddr> = local_ipv4_addrs()
             .into_iter()
             .filter(|ip| !is_tailscale_ip(IpAddr::V4(*ip)))
@@ -169,6 +178,7 @@ impl MdnsAdvertiser {
         props.insert("id".into(), self.device_id.clone());
         props.insert("name".into(), name.to_owned());
         props.insert("platform".into(), platform_name().to_owned());
+        props.insert("p".into(), policy.wire_name().to_owned());
         if let Some(fid) = fleet_id_prefix {
             props.insert("fleet".into(), fid.to_owned());
         }
@@ -342,6 +352,7 @@ pub async fn discover_peers(
             addr,
             via,
             fleet_verified: verified,
+            policy: info.policy,
             inviting: info.inviting,
             online: true,
             folders: info.folders.clone(),
@@ -383,6 +394,7 @@ pub async fn discover_peers(
                         addr,
                         via: ReachVia::Cached,
                         fleet_verified: true,
+                        policy: Policy::FleetOnly,
                         inviting: false,
                         online: false,
                         folders: if cached.folders.is_empty() {

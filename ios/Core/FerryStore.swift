@@ -54,7 +54,7 @@ public final class FerryStore: ObservableObject {
                 ed25519SeedHex: signing.rawRepresentation.hexString,
                 deviceName: defaultName,
                 port: FerryConstants.defaultPort,
-                policy: .fleetOnly,
+                policy: .ask,
                 fleetKeyHex: nil,
                 blockedDevices: [],
                 cachedPeers: [:],
@@ -85,6 +85,14 @@ public final class FerryStore: ObservableObject {
 
     public func setFleetKey(_ key: FleetKey?) {
         mutate { $0.fleetKeyHex = key?.hex }
+    }
+
+    @discardableResult
+    public func ensureFleetKey() -> FleetKey? {
+        if let existing = fleetKey { return existing }
+        guard let created = try? FleetKey.generate() else { return nil }
+        setFleetKey(created)
+        return created
     }
 
     public func setDeviceName(_ name: String) {
