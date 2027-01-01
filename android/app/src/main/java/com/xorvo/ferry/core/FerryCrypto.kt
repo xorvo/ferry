@@ -220,6 +220,67 @@ object FerryCrypto {
     fun macJoin(macKey: ByteArray, label: String): String =
         hmacSha256Hex(macKey, label.toByteArray(Charsets.UTF_8))
 
+    fun joinSafetyCode(clientPubHex: String, fleetId: String): String {
+        val digest = sha256("ferry-v2-join-code|$clientPubHex|$fleetId".toByteArray(Charsets.UTF_8))
+        val value = ((digest[0].toLong() and 0xFF) shl 24) or
+            ((digest[1].toLong() and 0xFF) shl 16) or
+            ((digest[2].toLong() and 0xFF) shl 8) or
+            (digest[3].toLong() and 0xFF)
+        return String.format("%04d", value % 10_000L)
+    }
+
+    fun deriveFleetApproveKey(
+        sharedSecret: ByteArray,
+        salt: ByteArray,
+        serverCertFp: String,
+        requestId: String
+    ): ByteArray {
+        val info = "ferry-v2-fleet-approve|$serverCertFp|$requestId".toByteArray(Charsets.UTF_8)
+        val hkdf = HKDFBytesGenerator(SHA256Digest())
+        hkdf.init(HKDFParameters(sharedSecret, salt, info))
+        val okm = ByteArray(32)
+        hkdf.generateBytes(okm, 0, 32)
+        return okm
+    }
+
+    fun encryptFleetBundle(
+        aeadKey: ByteArray,
+        plaintext: ByteArray,
+        serverCertFp: String,
+        requestId: String
+    ): Pair<String, String> {
+        val nonce = randomBytes(12)
+        val aad = "ferry-v2-fleet-bundle|$serverCertFp|$requestId".toByteArray(Charsets.UTF_8)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(aeadKey, "AES"), GCMParameterSpec(128, nonce))
+        cipher.updateAAD(aad)
+        val combined = cipher.doFinal(plaintext)
+        return toHex(nonce) to toHex(combined)
+    }
+
+    fun decryptFleetBundle(
+        aeadKey: ByteArray,
+        nonceHex: String,
+        ciphertextHex: String,
+        serverCertFp: String,
+        requestId: String
+    ): ByteArray {
+        val nonce = fromHex(nonceHex) ?: throw FerryCryptoException("Corrupted fleet bundle")
+        val combined = fromHex(ciphertextHex) ?: throw FerryCryptoException("Corrupted fleet bundle")
+        if (nonce.size != 12 || combined.size <= 16) {
+            throw FerryCryptoException("Corrupted fleet bundle")
+        }
+        val aad = "ferry-v2-fleet-bundle|$serverCertFp|$requestId".toByteArray(Charsets.UTF_8)
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(aeadKey, "AES"), GCMParameterSpec(128, nonce))
+            cipher.updateAAD(aad)
+            cipher.doFinal(combined)
+        } catch (_: Exception) {
+            throw FerryCryptoException("Could not decrypt fleet bundle")
+        }
+    }
+
     fun encryptFleetKey(
         aeadKey: ByteArray,
         fleetKey: FleetKey,

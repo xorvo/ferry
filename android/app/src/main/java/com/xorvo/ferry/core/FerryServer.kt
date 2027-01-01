@@ -35,7 +35,8 @@ class FerryServer(
     private val context: Context,
     private val store: FerryStore,
     private val onArrivalNotification: ((ReceivedRecord) -> Unit)? = null,
-    private val onPendingOfferNotification: ((PendingIncomingOffer) -> Unit)? = null
+    private val onPendingOfferNotification: ((PendingIncomingOffer) -> Unit)? = null,
+    private val onPendingJoinNotification: ((PendingJoinRequestUi) -> Unit)? = null
 ) {
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -57,6 +58,9 @@ class FerryServer(
 
     private val _pendingOffers = MutableStateFlow<List<PendingIncomingOffer>>(emptyList())
     val pendingOffers: StateFlow<List<PendingIncomingOffer>> = _pendingOffers.asStateFlow()
+
+    private val _pendingJoinRequests = MutableStateFlow<List<PendingJoinRequestUi>>(emptyList())
+    val pendingJoinRequests: StateFlow<List<PendingJoinRequestUi>> = _pendingJoinRequests.asStateFlow()
 
     private val _incomingTransfer = MutableStateFlow<IncomingProgress?>(null)
     val incomingTransfer: StateFlow<IncomingProgress?> = _incomingTransfer.asStateFlow()
@@ -124,8 +128,31 @@ class FerryServer(
         val sessions: MutableMap<String, JoinSession> = mutableMapOf()
     )
 
+    private sealed class PendingJoinState {
+        data object Pending : PendingJoinState()
+        data class Approved(
+            val serverEphemeralPub: String,
+            val salt: String,
+            val nonce: String,
+            val ciphertext: String
+        ) : PendingJoinState()
+        data object Rejected : PendingJoinState()
+    }
+
+    private data class PendingJoinEntry(
+        val statusToken: String,
+        val deviceId: String,
+        val name: String,
+        val platform: String,
+        val clientEphemeralPub: ByteArray,
+        val safetyCode: String,
+        val expiresAtMs: Long,
+        var state: PendingJoinState = PendingJoinState.Pending
+    )
+
     private val transfers = ConcurrentHashMap<String, ActiveTransfer>()
     private val pendingMap = ConcurrentHashMap<String, PendingOfferEntry>()
+    private val pendingJoins = ConcurrentHashMap<String, PendingJoinEntry>()
     private val inviteLock = Any()
     private var activeInvite: ActiveInvite? = null
 
@@ -283,6 +310,83 @@ class FerryServer(
         _pendingOffers.value = list
     }
 
+    fun respondToJoinRequest(requestId: String, approve: Boolean) {
+        val entry = pendingJoins[requestId] ?: return
+        if (entry.state !is PendingJoinState.Pending) return
+        if (!approve) {
+            entry.state = PendingJoinState.Rejected
+            publishPendingJoins()
+            return
+        }
+        val fk = store.fleetKey ?: run {
+            entry.state = PendingJoinState.Rejected
+            publishPendingJoins()
+            return
+        }
+        val bundle = FleetBundle(
+            fleetKeyHex = fk.hex,
+            fleetName = store.effectiveFleetName,
+            fleetVisible = store.fleetVisible,
+            knownPeers = collectKnownFleetPeers()
+        )
+        val plaintext = FerryJson.encodeToString(bundle).toByteArray(Charsets.UTF_8)
+        val (serverPriv, serverPub) = FerryCrypto.generateX25519KeyPair()
+        val salt = FerryCrypto.randomBytes(16)
+        val shared = FerryCrypto.x25519SharedSecret(serverPriv, entry.clientEphemeralPub)
+        val aeadKey = FerryCrypto.deriveFleetApproveKey(shared, salt, tlsIdentity.certFp, requestId)
+        val (nonceHex, ctHex) = FerryCrypto.encryptFleetBundle(aeadKey, plaintext, tlsIdentity.certFp, requestId)
+
+        entry.state = PendingJoinState.Approved(
+            serverEphemeralPub = FerryCrypto.toHex(serverPub),
+            salt = FerryCrypto.toHex(salt),
+            nonce = nonceHex,
+            ciphertext = ctHex
+        )
+        publishPendingJoins()
+    }
+
+    private fun publishPendingJoins() {
+        val now = System.currentTimeMillis()
+        val list = pendingJoins.entries
+            .filter { it.value.state is PendingJoinState.Pending && it.value.expiresAtMs > now }
+            .map { (id, e) ->
+                PendingJoinRequestUi(
+                    requestId = id,
+                    deviceId = e.deviceId,
+                    name = e.name,
+                    platform = e.platform,
+                    safetyCode = e.safetyCode
+                )
+            }
+            .sortedBy { it.createdAtMs }
+        _pendingJoinRequests.value = list
+    }
+
+    private fun collectKnownFleetPeers(): List<FleetPeerInfo> {
+        refreshLocalIps()
+        val list = mutableListOf<FleetPeerInfo>()
+        list.add(
+            FleetPeerInfo(
+                deviceId = store.deviceId,
+                name = store.deviceName,
+                platform = "android",
+                endpoints = _localIps.value.map { "$it:${_port.value}" }
+            )
+        )
+        for (cached in store.current.cachedPeers.values) {
+            if (cached.deviceId == store.deviceId) continue
+            list.add(
+                FleetPeerInfo(
+                    deviceId = cached.deviceId,
+                    name = cached.name,
+                    platform = cached.platform,
+                    endpoints = cached.endpoints
+                )
+            )
+        }
+        return list
+    }
+
     // MARK: - HTTP/1.1 Keep-Alive Request Handler
 
     private fun handleConnection(socket: SSLSocket) {
@@ -409,11 +513,35 @@ class FerryServer(
             val body = readBoundedBody(input, contentLength) ?: return 400 to errJson("Invalid request body")
             return handleJoinFinish(body)
         }
+        if (method == "POST" && path == "/v2/fleet/join-request") {
+            val body = readBoundedBody(input, contentLength) ?: return 400 to errJson("Invalid request body")
+            return handleFleetJoinRequest(body)
+        }
+        if (path.startsWith("/v2/fleet/join-request/")) {
+            val segs = path.removePrefix("/v2/fleet/join-request/").split('/')
+            when {
+                method == "GET" && segs.size == 2 && segs[1] == "status" ->
+                    return handleFleetJoinStatus(segs[0], headers)
+                method == "DELETE" && segs.size == 1 ->
+                    return handleFleetJoinCancel(segs[0], headers)
+            }
+        }
 
         val (trustErr, trust) = verifyTrust(method, path, headers)
         if (trustErr != null) {
             if (contentLength > 0) drainRemaining(input, contentLength)
             return trustErr
+        }
+
+        if (method == "GET" && path == "/v2/fleet/peers") {
+            if (trust != AuthTrust.FLEET) return 403 to errJson("Fleet authentication required")
+            return 200 to FerryJson.encodeToString(
+                FleetPeersResponse(
+                    fleetName = store.effectiveFleetName,
+                    fleetVisible = store.fleetVisible,
+                    peers = collectKnownFleetPeers()
+                )
+            )
         }
 
         if (method == "POST" && path == "/v2/offers") {
@@ -487,6 +615,8 @@ class FerryServer(
         val proof = if (fk != null && nonce != null && nonce.length in 1..128) {
             fk.serverProof(tlsIdentity.certFp, store.deviceId, nonce)
         } else null
+        val visible = fk != null && store.fleetVisible
+        refreshLocalIps()
 
         val info = InfoResponse(
             version = FerryConstants.PROTOCOL_VERSION,
@@ -494,7 +624,11 @@ class FerryServer(
             name = store.deviceName,
             platform = "android",
             certFp = tlsIdentity.certFp,
-            fleetId = fk?.fleetId,
+            fleetId = if (visible || proof != null) fk?.fleetId else null,
+            fleetName = if (visible) store.effectiveFleetName else null,
+            fleetVisible = visible,
+            canApproveJoins = visible && store.canApproveJoins,
+            ips = _localIps.value,
             folders = listOf("Inbox"),
             temporary = true,
             policy = store.policy,
@@ -502,6 +636,98 @@ class FerryServer(
             serverProof = proof
         )
         return 200 to FerryJson.encodeToString(info)
+    }
+
+    private fun handleFleetJoinRequest(body: ByteArray): Pair<Int, String> {
+        val fk = store.fleetKey ?: return 403 to errJson("This phone is not in a Fleet yet")
+        if (!store.fleetVisible || !store.canApproveJoins) {
+            return 403 to errJson("This phone does not accept Fleet join requests")
+        }
+        val req = runCatching {
+            FerryJson.decodeFromString<FleetJoinRequest>(String(body, Charsets.UTF_8))
+        }.getOrElse { return 400 to errJson("Invalid JSON") }
+        if (req.deviceId in store.current.blockedDevices) {
+            return 403 to errJson("This device is blocked")
+        }
+        val pubBytes = FerryCrypto.fromHex(req.clientEphemeralPub)
+            ?: return 400 to errJson("Invalid client key")
+        if (pubBytes.size != 32) return 400 to errJson("Invalid client key length")
+
+        val reqId = if (req.requestId.length in 8..64) req.requestId else FerryCrypto.randomHex(16)
+        val statusToken = FerryCrypto.randomHex(16)
+        val safetyCode = FerryCrypto.joinSafetyCode(req.clientEphemeralPub, fk.fleetId)
+
+        pendingJoins[reqId] = PendingJoinEntry(
+            statusToken = statusToken,
+            deviceId = req.deviceId,
+            name = req.name,
+            platform = req.platform,
+            clientEphemeralPub = pubBytes,
+            safetyCode = safetyCode,
+            expiresAtMs = System.currentTimeMillis() + 120_000L
+        )
+        publishPendingJoins()
+        onPendingJoinNotification?.invoke(
+            PendingJoinRequestUi(
+                requestId = reqId,
+                deviceId = req.deviceId,
+                name = req.name,
+                platform = req.platform,
+                safetyCode = safetyCode
+            )
+        )
+        return 200 to FerryJson.encodeToString(
+            FleetJoinRequestResponse(
+                status = "pending",
+                requestId = reqId,
+                statusToken = statusToken,
+                safetyCode = safetyCode,
+                pollAfterMs = 500L
+            )
+        )
+    }
+
+    private fun handleFleetJoinStatus(requestId: String, headers: Map<String, String>): Pair<Int, String> {
+        val entry = pendingJoins[requestId] ?: return 404 to errJson("Join request not found")
+        val token = headers["x-ferry-upload-token"].orEmpty()
+        val devId = headers["x-ferry-device-id"].orEmpty()
+        val authorized = (token.isNotEmpty() && FerryCrypto.constantTimeEqualHex(entry.statusToken, token)) ||
+            (entry.deviceId.isNotEmpty() && entry.deviceId == devId)
+        if (!authorized) return 403 to errJson("Not authorized")
+
+        if (entry.state is PendingJoinState.Pending && System.currentTimeMillis() >= entry.expiresAtMs) {
+            entry.state = PendingJoinState.Rejected
+            publishPendingJoins()
+        }
+        val resp = when (val st = entry.state) {
+            is PendingJoinState.Pending -> FleetJoinStatusResponse(status = "pending")
+            is PendingJoinState.Approved -> FleetJoinStatusResponse(
+                status = "approved",
+                serverEphemeralPub = st.serverEphemeralPub,
+                salt = st.salt,
+                nonce = st.nonce,
+                ciphertext = st.ciphertext
+            )
+            is PendingJoinState.Rejected -> FleetJoinStatusResponse(status = "rejected")
+        }
+        if (entry.state !is PendingJoinState.Pending) {
+            pendingJoins.remove(requestId)
+        }
+        return 200 to FerryJson.encodeToString(resp)
+    }
+
+    private fun handleFleetJoinCancel(requestId: String, headers: Map<String, String>): Pair<Int, String> {
+        val entry = pendingJoins[requestId]
+        if (entry != null) {
+            val token = headers["x-ferry-upload-token"].orEmpty()
+            val devId = headers["x-ferry-device-id"].orEmpty()
+            val authorized = (token.isNotEmpty() && FerryCrypto.constantTimeEqualHex(entry.statusToken, token)) ||
+                (entry.deviceId.isNotEmpty() && entry.deviceId == devId)
+            if (!authorized) return 403 to errJson("Not authorized")
+            pendingJoins.remove(requestId)
+            publishPendingJoins()
+        }
+        return 200 to """{"status":"cancelled"}"""
     }
 
     private fun summarizeOffer(offer: OfferRequest): Pair<String, Long> = when (offer.kind) {

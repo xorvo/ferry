@@ -41,6 +41,9 @@ class FerryApp : Application() {
             },
             onPendingOfferNotification = { offer ->
                 FerryReceiverService.postPendingOfferNotification(this, offer)
+            },
+            onPendingJoinNotification = { joinReq ->
+                FerryReceiverService.postPendingJoinNotification(this, joinReq, store.effectiveFleetName)
             }
         )
         server.onServiceStateChanged = {

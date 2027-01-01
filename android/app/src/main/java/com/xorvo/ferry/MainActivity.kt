@@ -43,6 +43,7 @@ import com.xorvo.ferry.ui.FerryColors
 import com.xorvo.ferry.ui.FerryStatusBarHost
 import com.xorvo.ferry.ui.FerryTheme
 import com.xorvo.ferry.ui.FerryToast
+import com.xorvo.ferry.ui.IncomingJoinRequestSheet
 import com.xorvo.ferry.ui.IncomingOfferSheet
 import com.xorvo.ferry.ui.PinJoinSheet
 import com.xorvo.ferry.ui.ReceiveTab
@@ -68,6 +69,7 @@ class MainActivity : ComponentActivity() {
                 var pinTargetPeer by remember { mutableStateOf<FerryPeer?>(null) }
 
                 val pendingOffers by app.server.pendingOffers.collectAsState()
+                val pendingJoins by app.server.pendingJoinRequests.collectAsState()
                 val lastArrival by app.server.lastArrival.collectAsState()
                 val availableUpdate by app.availableUpdate.collectAsState()
                 var lastHandledArrivalId by remember { mutableStateOf(lastArrival?.id) }
@@ -241,6 +243,23 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     )
+                }
+
+                // Fleet join approval sheet (when another device requests to join our Fleet)
+                if (pendingOffers.isEmpty()) {
+                    pendingJoins.firstOrNull()?.let { req ->
+                        IncomingJoinRequestSheet(
+                            req = req,
+                            fleetName = app.store.effectiveFleetName,
+                            onDecide = { approve ->
+                                app.server.respondToJoinRequest(req.requestId, approve)
+                                statusToast = FerryToast(
+                                    if (approve) FerryToast.Kind.SUCCESS else FerryToast.Kind.INFO,
+                                    if (approve) "Approved ${req.name} into ${app.store.effectiveFleetName}" else "Declined ${req.name}"
+                                )
+                            }
+                        )
+                    }
                 }
 
                 if (showPinSheet) {

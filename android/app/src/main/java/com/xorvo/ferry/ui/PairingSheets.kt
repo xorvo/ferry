@@ -57,7 +57,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.xorvo.ferry.core.DiscoveredFleet
 import com.xorvo.ferry.core.FerryClient
+import com.xorvo.ferry.core.FerryCrypto
 import com.xorvo.ferry.core.FerryDiscovery
 import com.xorvo.ferry.core.FerryPeer
 import com.xorvo.ferry.core.FerryServer
@@ -65,7 +67,11 @@ import com.xorvo.ferry.core.FerryStore
 import com.xorvo.ferry.core.OfferDecision
 import com.xorvo.ferry.core.OfferKind
 import com.xorvo.ferry.core.PendingIncomingOffer
+import com.xorvo.ferry.core.PendingJoinRequestUi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -257,6 +263,7 @@ fun PinJoinSheet(
     onPaired: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val peers by discovery.peers.collectAsState()
     val invitingPeers = peers.filter { it.online && it.inviting }
@@ -361,7 +368,14 @@ fun PinJoinSheet(
                             busy = false
                             return@launch
                         }
-                        val client = FerryClient(target.first, target.second, store.deviceId, store.fleetKey, 10L)
+                        val client = FerryClient(
+                            target.first,
+                            target.second,
+                            store.deviceId,
+                            store.fleetKey,
+                            10L,
+                            FerryClient.socketFactoryForHost(context, target.first)
+                        )
                         runCatching { client.joinViaPin(store.deviceName, pinDigits) }
                             .onSuccess { key ->
                                 store.setFleetKey(key)
@@ -400,6 +414,7 @@ fun AddHostSheet(
     onAdded: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var hostInput by remember { mutableStateOf("") }
     var probing by remember { mutableStateOf(false) }
@@ -468,6 +483,301 @@ fun AddHostSheet(
                 }
             }
             Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun IncomingJoinRequestSheet(
+    req: PendingJoinRequestUi,
+    fleetName: String,
+    onDecide: (Boolean) -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = { onDecide(false) },
+        containerColor = FerryColors.Surface
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 12.dp)
+        ) {
+            Text("Fleet Join Request", color = FerryColors.Sub, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "${req.name} wants to join \"$fleetName\"",
+                color = FerryColors.Ink,
+                fontSize = 19.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(req.platform.replaceFirstChar { it.uppercase() }, color = FerryColors.Sub, fontSize = 13.sp)
+            Spacer(Modifier.height(18.dp))
+
+            Surface(
+                color = FerryColors.SurfaceElevated,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, FerryColors.Lime.copy(alpha = 0.4f))
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp)
+                ) {
+                    Text("VERIFICATION CODE", color = FerryColors.Sub, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = req.safetyCode,
+                        color = FerryColors.Lime,
+                        fontSize = 32.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(20.dp))
+            Button(
+                onClick = { onDecide(true) },
+                colors = ButtonDefaults.buttonColors(containerColor = FerryColors.Lime, contentColor = Color.Black),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+            ) {
+                Text("Approve into Fleet", fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.height(8.dp))
+            TextButton(onClick = { onDecide(false) }) {
+                Text("Decline", color = FerryColors.Coral, fontWeight = FontWeight.SemiBold)
+            }
+            Spacer(Modifier.height(20.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CreateFleetSheet(
+    defaultName: String,
+    onCreate: (String, Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var nameDraft by remember { mutableStateOf(defaultName) }
+    var visible by remember { mutableStateOf(true) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = FerryColors.Surface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 12.dp)
+        ) {
+            Text("Create Your Fleet", color = FerryColors.Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "Your Fleet links all your devices for instant auto-accept transfers across LAN and Tailscale.",
+                color = FerryColors.Sub,
+                fontSize = 12.5.sp
+            )
+            Spacer(Modifier.height(14.dp))
+            OutlinedTextField(
+                value = nameDraft,
+                onValueChange = { nameDraft = it.take(32) },
+                label = { Text("Fleet name") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Visible on LAN & Tailscale", color = FerryColors.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text("New devices can see this Fleet and request to join", color = FerryColors.Sub, fontSize = 12.sp)
+                }
+                androidx.compose.material3.Switch(checked = visible, onCheckedChange = { visible = it })
+            }
+            Spacer(Modifier.height(16.dp))
+            Button(
+                enabled = nameDraft.isNotBlank(),
+                onClick = { onCreate(nameDraft.trim(), visible) },
+                colors = ButtonDefaults.buttonColors(containerColor = FerryColors.Lime, contentColor = Color.Black),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+            ) {
+                Text("Create Fleet", fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FleetJoinWaitingSheet(
+    fleet: DiscoveredFleet,
+    store: FerryStore,
+    onJoined: (String) -> Unit,
+    onError: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val requestId = remember { FerryCrypto.randomHex(16) }
+    val keyPair = remember { FerryCrypto.generateX25519KeyPair() }
+    val clientPubHex = remember { FerryCrypto.toHex(keyPair.second) }
+    val safetyCode = remember { FerryCrypto.joinSafetyCode(clientPubHex, fleet.fleetId) }
+
+    var activeApprovers by remember { mutableStateOf<List<Triple<FerryClient, String, String>>>(emptyList()) }
+    var statusText by remember { mutableStateOf("Sending request to ${fleet.fleetName}…") }
+
+    fun cancelAll() {
+        val list = activeApprovers
+        scope.launch {
+            for ((client, token, _) in list) {
+                client.cancelFleetJoin(requestId, token)
+            }
+        }
+    }
+
+    LaunchedEffect(fleet.fleetId) {
+        val targets = fleet.approvers.ifEmpty { fleet.peers.filter { it.online } }
+        val submitted = targets.map { peer ->
+            async {
+                val client = FerryClient(
+                    host = peer.host,
+                    port = peer.port,
+                    deviceId = store.deviceId,
+                    fleetKey = null,
+                    timeoutSec = 8L,
+                    socketFactory = FerryClient.socketFactoryForHost(context, peer.host)
+                )
+                runCatching {
+                    val (resp, certFp) = client.submitFleetJoinRequest(requestId, store.deviceName, clientPubHex)
+                    Triple(client, resp.statusToken, certFp)
+                }.getOrNull()
+            }
+        }.awaitAll().filterNotNull()
+
+        if (submitted.isEmpty()) {
+            onError("No approver device in ${fleet.fleetName} accepted join requests")
+            onDismiss()
+            return@LaunchedEffect
+        }
+        activeApprovers = submitted
+        val names = targets.joinToString(", ") { it.name }
+        statusText = "Waiting for approval on $names…"
+
+        val deadline = System.currentTimeMillis() + 120_000L
+        var rejectedCount = 0
+        val live = submitted.toMutableList()
+        while (isActive && System.currentTimeMillis() < deadline && live.isNotEmpty()) {
+            delay(500L)
+            val iter = live.iterator()
+            while (iter.hasNext()) {
+                val (client, token, certFp) = iter.next()
+                val st = runCatching { client.pollFleetJoinStatus(requestId, token) }.getOrNull() ?: continue
+                when (st.status) {
+                    "approved" -> {
+                        val bundle = runCatching {
+                            client.decryptApprovedBundle(requestId, certFp, keyPair.first, st)
+                        }.getOrElse { e ->
+                            onError(e.message ?: "Failed to decrypt fleet key")
+                            onDismiss()
+                            return@LaunchedEffect
+                        }
+                        store.adoptFleetBundle(bundle)
+                        // Cancel pending request on remaining approvers
+                        for ((otherClient, otherToken, _) in submitted) {
+                            if (otherClient !== client) {
+                                otherClient.cancelFleetJoin(requestId, otherToken)
+                            }
+                        }
+                        onJoined("Joined \"${bundle.fleetName}\"!")
+                        onDismiss()
+                        return@LaunchedEffect
+                    }
+                    "rejected" -> {
+                        rejectedCount++
+                        iter.remove()
+                    }
+                }
+            }
+            if (live.isEmpty() && rejectedCount > 0) {
+                onError("Join request was declined")
+                onDismiss()
+                return@LaunchedEffect
+            }
+        }
+        cancelAll()
+        onError("Join request timed out")
+        onDismiss()
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = {
+            cancelAll()
+            onDismiss()
+        },
+        containerColor = FerryColors.Surface
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 12.dp)
+        ) {
+            CircularProgressIndicator(color = FerryColors.Lime, strokeWidth = 3.dp, modifier = Modifier.size(32.dp))
+            Spacer(Modifier.height(14.dp))
+            Text("Joining ${fleet.fleetName}", color = FerryColors.Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(6.dp))
+            Text(statusText, color = FerryColors.Sub, fontSize = 13.sp, textAlign = TextAlign.Center)
+            Spacer(Modifier.height(18.dp))
+
+            Surface(
+                color = FerryColors.SurfaceElevated,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, FerryColors.Lime.copy(alpha = 0.4f))
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 26.dp, vertical = 12.dp)
+                ) {
+                    Text("VERIFICATION CODE", color = FerryColors.Sub, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = safetyCode,
+                        color = FerryColors.Lime,
+                        fontSize = 34.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = "Approve on any of your Fleet devices to unlock automatic transfers.",
+                color = FerryColors.Sub,
+                fontSize = 12.sp,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(16.dp))
+            TextButton(onClick = {
+                cancelAll()
+                onDismiss()
+            }) {
+                Text("Cancel", color = FerryColors.Amber, fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.height(20.dp))
         }
     }
 }

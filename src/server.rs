@@ -1,22 +1,25 @@
 use crate::{
     client,
     crypto::{
-        FleetKey, Identity, ct_eq_hex, derive_join_keys, encrypt_fleet_key, mac_join,
-        new_ephemeral_x25519, random_hex, random_pin,
+        FleetKey, Identity, ct_eq_hex, derive_fleet_approve_key, derive_join_keys,
+        encrypt_fleet_bundle, encrypt_fleet_key, join_safety_code, mac_join, new_ephemeral_x25519,
+        random_hex, random_pin,
     },
     desktop,
-    discovery::{self, MdnsAdvertiser},
+    discovery::{self, MdnsAdvParams, MdnsAdvertiser},
     expiry,
     model::{
-        Config, Destination, MAX_FOLDER_ITEMS, MAX_JSON_BYTES, MAX_TEXT_BYTES, Policy,
-        control_socket_path, home, lock_file, platform_name, valid_filename, valid_rel_path,
+        Config, Destination, MAX_FOLDER_ITEMS, MAX_JSON_BYTES, MAX_TEXT_BYTES, PeerCache, Policy,
+        control_socket_path, display_name, home, lock_file, platform_name, valid_filename,
+        valid_rel_path,
     },
     protocol::{
         ActiveTransferProgress, CommitRequest, CommitResponse, ControlRequest, ControlResponse,
-        DaemonStateSnapshot, ErrorResponse, InfoResponse, ItemUploadResponse, JoinFinishRequest,
-        JoinFinishResponse, JoinStartRequest, JoinStartResponse, OfferDecision, OfferKind,
-        OfferRequest, OfferResponse, PROTOCOL_VERSION, PendingOfferSummary, RecentReceived,
-        TransferStatusResponse,
+        DaemonStateSnapshot, ErrorResponse, FleetBundle, FleetJoinRequest,
+        FleetJoinRequestResponse, FleetJoinStatusResponse, FleetPeerInfo, FleetPeersResponse,
+        InfoResponse, ItemUploadResponse, JoinFinishRequest, JoinFinishResponse, JoinStartRequest,
+        JoinStartResponse, OfferDecision, OfferKind, OfferRequest, OfferResponse, PROTOCOL_VERSION,
+        PendingJoinSummary, PendingOfferSummary, RecentReceived, TransferStatusResponse,
     },
     storage::{self, StagedFolderItem},
 };
@@ -243,11 +246,36 @@ struct ActiveInvite {
     sessions: HashMap<String, JoinSession>,
 }
 
+enum PendingJoinState {
+    Pending,
+    Approved {
+        server_ephemeral_pub: String,
+        salt: String,
+        nonce: String,
+        ciphertext: String,
+    },
+    Rejected,
+}
+
+struct PendingJoinRequest {
+    status_token: String,
+    device_id: String,
+    name: String,
+    platform: String,
+    client_ephemeral_pub: [u8; 32],
+    safety_code: String,
+    created: Instant,
+    created_at: u64,
+    expires_at: u64,
+    state: PendingJoinState,
+}
+
 struct ServerState {
     identity: Identity,
     port: u16,
     transfers: Mutex<HashMap<String, ActiveTransfer>>,
     pending_offers: Mutex<HashMap<String, PendingOffer>>,
+    pending_joins: Mutex<HashMap<String, PendingJoinRequest>>,
     recent_received: Mutex<Vec<RecentReceived>>,
     last_gui_poll: Mutex<Option<Instant>>,
     invite: Mutex<Option<ActiveInvite>>,
@@ -320,7 +348,16 @@ impl ServerState {
             if let Ok(mdns) = self.mdns.lock()
                 && let Some(adv) = mdns.as_ref()
             {
-                adv.update(&cfg.name, fleet_prefix.as_deref(), cfg.policy, inv);
+                let fname = cfg.effective_fleet_name();
+                adv.update(&MdnsAdvParams {
+                    name: &cfg.name,
+                    fleet_id_prefix: fleet_prefix.as_deref(),
+                    fleet_name: fleet_prefix.as_ref().map(|_| fname.as_str()),
+                    fleet_visible: cfg.fleet_visible,
+                    can_approve_joins: cfg.can_approve_joins,
+                    policy: cfg.policy,
+                    inviting: inv,
+                });
             }
         }
     }
@@ -379,6 +416,9 @@ impl ServerState {
         let mut pending = self.pending_offers.lock().expect("pending mutex");
         pending.retain(|_, p| p.created.elapsed() < Duration::from_secs(PENDING_TTL_SECS + 60));
         drop(pending);
+        let mut pjoins = self.pending_joins.lock().expect("pending joins mutex");
+        pjoins.retain(|_, p| p.created.elapsed() < Duration::from_secs(PENDING_TTL_SECS + 60));
+        drop(pjoins);
         let _ = self.is_inviting();
     }
 
@@ -423,6 +463,24 @@ impl ServerState {
             list.sort_by_key(|p| p.created_at);
             list
         };
+        let pending_join_requests = {
+            let guard = self.pending_joins.lock().expect("pending joins mutex");
+            let mut list: Vec<PendingJoinSummary> = guard
+                .iter()
+                .filter(|(_, p)| matches!(p.state, PendingJoinState::Pending) && p.expires_at > now)
+                .map(|(id, p)| PendingJoinSummary {
+                    request_id: id.clone(),
+                    device_id: p.device_id.clone(),
+                    name: p.name.clone(),
+                    platform: p.platform.clone(),
+                    safety_code: p.safety_code.clone(),
+                    created_at: p.created_at,
+                    expires_at: p.expires_at,
+                })
+                .collect();
+            list.sort_by_key(|p| p.created_at);
+            list
+        };
         let active_transfers = {
             let guard = self.transfers.lock().expect("transfers mutex");
             let mut list: Vec<(Instant, ActiveTransferProgress)> = guard
@@ -438,12 +496,16 @@ impl ServerState {
             .map(|ip| ip.to_string())
             .collect();
         let inbox_path = home()?.join("Ferry/Inbox").to_string_lossy().into_owned();
+        let fleet_name = fk.as_ref().map(|_| cfg.effective_fleet_name());
         Ok(DaemonStateSnapshot {
             device_id: self.identity.device_id.clone(),
             name: cfg.name.clone(),
             port: self.port,
             policy: cfg.policy,
             fleet_id: fk.as_ref().map(FleetKey::fleet_id),
+            fleet_name,
+            fleet_visible: cfg.fleet_visible,
+            can_approve_joins: cfg.can_approve_joins,
             fleet_token: fk.as_ref().map(FleetKey::to_token),
             active_invite_pin,
             invite_expires_at,
@@ -451,6 +513,7 @@ impl ServerState {
             folders: cfg.folder_names(),
             inbox_path,
             pending_offers,
+            pending_join_requests,
             active_transfers,
             recent_received,
         })
@@ -490,13 +553,19 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
             .as_deref()
             .and_then(|h| FleetKey::from_hex(h).ok())
             .map(|fk| fk.fleet_id_prefix());
+        let fname = cfg.effective_fleet_name();
         match MdnsAdvertiser::start(
             &identity.device_id,
-            &cfg.name,
             local_addr.port(),
-            fleet_prefix.as_deref(),
-            cfg.policy,
-            false,
+            &MdnsAdvParams {
+                name: &cfg.name,
+                fleet_id_prefix: fleet_prefix.as_deref(),
+                fleet_name: fleet_prefix.as_ref().map(|_| fname.as_str()),
+                fleet_visible: cfg.fleet_visible,
+                can_approve_joins: cfg.can_approve_joins,
+                policy: cfg.policy,
+                inviting: false,
+            },
         ) {
             Ok(adv) => Some(adv),
             Err(e) => {
@@ -513,6 +582,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         port: local_addr.port(),
         transfers: Mutex::new(HashMap::new()),
         pending_offers: Mutex::new(HashMap::new()),
+        pending_joins: Mutex::new(HashMap::new()),
         recent_received: Mutex::new(Vec::new()),
         last_gui_poll: Mutex::new(None),
         invite: Mutex::new(None),
@@ -666,6 +736,53 @@ async fn handle_control(stream: tokio::net::UnixStream, state: Arc<ServerState>)
                 message: format!("{e:#}"),
             },
         },
+        Ok(ControlRequest::RespondJoinRequest {
+            request_id,
+            approve,
+        }) => match resolve_pending_join(&state, &request_id, approve) {
+            Ok(()) => ControlResponse::Ok {
+                port: state.port,
+                device_id: state.identity.device_id.clone(),
+            },
+            Err(e) => ControlResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
+        Ok(ControlRequest::UpdateFleetConfig {
+            fleet_name,
+            fleet_visible,
+            can_approve_joins,
+            create_if_missing,
+        }) => {
+            let res = Config::edit(|c| {
+                if create_if_missing && c.fleet_key.is_none() {
+                    c.fleet_key = Some(FleetKey::generate().to_hex());
+                }
+                if let Some(ref name) = fleet_name {
+                    display_name(name)?;
+                    c.fleet_name = Some(name.trim().to_owned());
+                }
+                if let Some(vis) = fleet_visible {
+                    c.fleet_visible = vis;
+                }
+                if let Some(can) = can_approve_joins {
+                    c.can_approve_joins = can;
+                }
+                Ok(())
+            });
+            match res {
+                Ok(_) => {
+                    state.refresh_mdns();
+                    ControlResponse::Ok {
+                        port: state.port,
+                        device_id: state.identity.device_id.clone(),
+                    }
+                }
+                Err(e) => ControlResponse::Error {
+                    message: format!("{e:#}"),
+                },
+            }
+        }
         Ok(ControlRequest::SetPolicy { policy }) => {
             match Config::edit(|c| {
                 c.policy = policy;
@@ -1309,11 +1426,37 @@ async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Response<Full
         };
         return handle_join_finish(&state, &cfg, req_body);
     }
+    if method == Method::POST && path == "/v2/fleet/join-request" {
+        let req_body: FleetJoinRequest = match read_json_body(req.into_body()).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        return handle_fleet_join_request(state.clone(), &cfg, req_body);
+    }
+    if let Some(rest) = path.strip_prefix("/v2/fleet/join-request/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        match (method.clone(), parts.as_slice()) {
+            (Method::GET, [req_id, "status"]) => {
+                return handle_fleet_join_status(&state, req_id, &headers);
+            }
+            (Method::DELETE, [req_id]) => {
+                return handle_fleet_join_cancel(&state, req_id, &headers);
+            }
+            _ => {}
+        }
+    }
 
     let trust = match verify_request_trust(&state, &cfg, &method, &path, &headers) {
         Ok(t) => t,
         Err(r) => return r,
     };
+
+    if method == Method::GET && path == "/v2/fleet/peers" {
+        if trust != AuthTrust::Fleet {
+            return err_resp(StatusCode::FORBIDDEN, "Fleet authentication required");
+        }
+        return handle_fleet_peers(&state, &cfg);
+    }
 
     if method == Method::POST && path == "/v2/offers" {
         let offer: OfferRequest = match read_json_body(req.into_body()).await {
@@ -1386,13 +1529,31 @@ fn handle_info(state: &ServerState, cfg: &Config, query: Option<&str>) -> Respon
         }
         _ => None,
     };
+    let has_fleet = fk.is_some();
+    let visible = has_fleet && cfg.fleet_visible;
+    let ips: Vec<String> = discovery::local_ipv4_addrs()
+        .into_iter()
+        .map(|ip| ip.to_string())
+        .collect();
     let info = InfoResponse {
         version: PROTOCOL_VERSION,
         device_id: state.identity.device_id.clone(),
         name: cfg.name.clone(),
         platform: platform_name().to_owned(),
         cert_fp: state.identity.cert_fp.clone(),
-        fleet_id: fk.map(|k| k.fleet_id()),
+        fleet_id: if visible || server_proof.is_some() {
+            fk.map(|k| k.fleet_id())
+        } else {
+            None
+        },
+        fleet_name: if visible {
+            Some(cfg.effective_fleet_name())
+        } else {
+            None
+        },
+        fleet_visible: visible,
+        can_approve_joins: visible && cfg.can_approve_joins,
+        ips,
         folders: cfg.folder_names(),
         temporary: true, // daemon itself runs the expiry loop
         policy: cfg.policy,
@@ -1400,6 +1561,285 @@ fn handle_info(state: &ServerState, cfg: &Config, query: Option<&str>) -> Respon
         server_proof,
     };
     json_resp(StatusCode::OK, &info)
+}
+
+fn collect_known_fleet_peers(state: &ServerState, cfg: &Config) -> Vec<FleetPeerInfo> {
+    let mut list = Vec::new();
+    let self_endpoints: Vec<String> = discovery::local_ipv4_addrs()
+        .into_iter()
+        .map(|ip| format!("{ip}:{}", state.port))
+        .collect();
+    list.push(FleetPeerInfo {
+        device_id: state.identity.device_id.clone(),
+        name: cfg.name.clone(),
+        platform: platform_name().to_owned(),
+        endpoints: self_endpoints,
+    });
+    if let Ok(cache) = PeerCache::read() {
+        for peer in cache.peers.into_values() {
+            if peer.device_id == state.identity.device_id {
+                continue;
+            }
+            list.push(FleetPeerInfo {
+                device_id: peer.device_id,
+                name: peer.name,
+                platform: peer.platform,
+                endpoints: peer.addrs.into_iter().map(|a| a.to_string()).collect(),
+            });
+        }
+    }
+    list
+}
+
+fn handle_fleet_peers(state: &ServerState, cfg: &Config) -> Response<Full<Bytes>> {
+    json_resp(
+        StatusCode::OK,
+        &FleetPeersResponse {
+            fleet_name: cfg.effective_fleet_name(),
+            fleet_visible: cfg.fleet_visible,
+            peers: collect_known_fleet_peers(state, cfg),
+        },
+    )
+}
+
+fn handle_fleet_join_request(
+    state: Arc<ServerState>,
+    cfg: &Config,
+    req: FleetJoinRequest,
+) -> Response<Full<Bytes>> {
+    let Some(fk_hex) = cfg.fleet_key.as_deref() else {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "This device does not belong to a Fleet yet",
+        );
+    };
+    let Ok(fk) = FleetKey::from_hex(fk_hex) else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Invalid fleet key");
+    };
+    if !cfg.fleet_visible || !cfg.can_approve_joins {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "This device does not accept Fleet join requests",
+        );
+    }
+    if cfg.blocked_devices.contains(&req.device_id) {
+        return err_resp(StatusCode::FORBIDDEN, "This device is blocked");
+    }
+    let Ok(pub_bytes) = hex::decode(&req.client_ephemeral_pub) else {
+        return err_resp(StatusCode::BAD_REQUEST, "Invalid client ephemeral key");
+    };
+    if pub_bytes.len() != 32 {
+        return err_resp(StatusCode::BAD_REQUEST, "Invalid client key length");
+    }
+    let mut client_pub = [0u8; 32];
+    client_pub.copy_from_slice(&pub_bytes);
+
+    let request_id = if req.request_id.len() >= 8 && req.request_id.len() <= 64 {
+        req.request_id.clone()
+    } else {
+        random_hex(16)
+    };
+    let status_token = random_hex(16);
+    let safety_code = join_safety_code(&req.client_ephemeral_pub, &fk.fleet_id());
+    let now = expiry::now().unwrap_or(0);
+    let fleet_name = cfg.effective_fleet_name();
+    let req_name = req.name.clone();
+    let req_platform = req.platform.clone();
+    let code_for_prompt = safety_code.clone();
+
+    {
+        let mut guard = state.pending_joins.lock().expect("pending joins mutex");
+        guard.insert(
+            request_id.clone(),
+            PendingJoinRequest {
+                status_token: status_token.clone(),
+                device_id: req.device_id,
+                name: req.name,
+                platform: req.platform,
+                client_ephemeral_pub: client_pub,
+                safety_code: safety_code.clone(),
+                created: Instant::now(),
+                created_at: now,
+                expires_at: now + PENDING_TTL_SECS,
+                state: PendingJoinState::Pending,
+            },
+        );
+    }
+
+    if !state.has_active_gui() && desktop::has_gui_session() {
+        let st_clone = state.clone();
+        let rid_clone = request_id.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(approve) = desktop::prompt_fleet_join_request(
+                &req_name,
+                &req_platform,
+                &fleet_name,
+                &code_for_prompt,
+            ) {
+                let _ = resolve_pending_join(&st_clone, &rid_clone, approve);
+            }
+        });
+    } else if state.has_active_gui() {
+        state.notify_desktop(
+            &format!("Ferry Fleet · {req_name}"),
+            &format!("Wants to join \"{fleet_name}\" (code {code_for_prompt})"),
+        );
+    }
+
+    json_resp(
+        StatusCode::OK,
+        &FleetJoinRequestResponse {
+            status: "pending".into(),
+            request_id,
+            status_token,
+            safety_code,
+            poll_after_ms: 500,
+        },
+    )
+}
+
+fn resolve_pending_join(state: &ServerState, request_id: &str, approve: bool) -> Result<()> {
+    let client_pub = {
+        let mut guard = state.pending_joins.lock().expect("pending joins mutex");
+        let Some(entry) = guard.get_mut(request_id) else {
+            anyhow::bail!("Unknown or expired join request {request_id}");
+        };
+        if !matches!(entry.state, PendingJoinState::Pending) {
+            return Ok(());
+        }
+        if !approve {
+            entry.state = PendingJoinState::Rejected;
+            return Ok(());
+        }
+        entry.client_ephemeral_pub
+    };
+
+    let cfg = Config::read()?;
+    let fk_hex = cfg
+        .fleet_key
+        .as_deref()
+        .context("Fleet key unavailable on approver")?;
+    let _ = FleetKey::from_hex(fk_hex)?;
+
+    let bundle = FleetBundle {
+        fleet_key_hex: fk_hex.to_owned(),
+        fleet_name: cfg.effective_fleet_name(),
+        fleet_visible: cfg.fleet_visible,
+        known_peers: collect_known_fleet_peers(state, &cfg),
+    };
+    let plaintext = serde_json::to_vec(&bundle)?;
+
+    let (server_secret, server_pub) = new_ephemeral_x25519();
+    let salt_hex = random_hex(16);
+    let salt = hex::decode(&salt_hex)?;
+    let shared = server_secret
+        .diffie_hellman(&X25519Public::from(client_pub))
+        .to_bytes();
+    let aead_key = derive_fleet_approve_key(&shared, &salt, &state.identity.cert_fp, request_id)?;
+    let (nonce, ciphertext) =
+        encrypt_fleet_bundle(&aead_key, &plaintext, &state.identity.cert_fp, request_id)?;
+
+    let mut guard = state.pending_joins.lock().expect("pending joins mutex");
+    if let Some(entry) = guard.get_mut(request_id)
+        && matches!(entry.state, PendingJoinState::Pending)
+    {
+        entry.state = PendingJoinState::Approved {
+            server_ephemeral_pub: hex::encode(server_pub),
+            salt: salt_hex,
+            nonce,
+            ciphertext,
+        };
+    }
+    Ok(())
+}
+
+fn handle_fleet_join_status(
+    state: &ServerState,
+    request_id: &str,
+    headers: &HeaderMap,
+) -> Response<Full<Bytes>> {
+    let token = headers
+        .get("x-ferry-upload-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let device_id = headers
+        .get("x-ferry-device-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let now = expiry::now().unwrap_or(0);
+
+    let mut guard = state.pending_joins.lock().expect("pending joins mutex");
+    let Some(entry) = guard.get_mut(request_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "Join request not found");
+    };
+    let authorized = (!token.is_empty() && ct_eq_hex(&entry.status_token, token))
+        || (!entry.device_id.is_empty() && entry.device_id == device_id);
+    if !authorized {
+        return err_resp(StatusCode::FORBIDDEN, "Not authorized");
+    }
+    if matches!(entry.state, PendingJoinState::Pending) && entry.expires_at <= now {
+        entry.state = PendingJoinState::Rejected;
+    }
+    let resp = match &entry.state {
+        PendingJoinState::Pending => FleetJoinStatusResponse {
+            status: "pending".into(),
+            server_ephemeral_pub: None,
+            salt: None,
+            nonce: None,
+            ciphertext: None,
+        },
+        PendingJoinState::Approved {
+            server_ephemeral_pub,
+            salt,
+            nonce,
+            ciphertext,
+        } => FleetJoinStatusResponse {
+            status: "approved".into(),
+            server_ephemeral_pub: Some(server_ephemeral_pub.clone()),
+            salt: Some(salt.clone()),
+            nonce: Some(nonce.clone()),
+            ciphertext: Some(ciphertext.clone()),
+        },
+        PendingJoinState::Rejected => FleetJoinStatusResponse {
+            status: "rejected".into(),
+            server_ephemeral_pub: None,
+            salt: None,
+            nonce: None,
+            ciphertext: None,
+        },
+    };
+    if !matches!(entry.state, PendingJoinState::Pending) {
+        guard.remove(request_id);
+    }
+    json_resp(StatusCode::OK, &resp)
+}
+
+fn handle_fleet_join_cancel(
+    state: &ServerState,
+    request_id: &str,
+    headers: &HeaderMap,
+) -> Response<Full<Bytes>> {
+    let token = headers
+        .get("x-ferry-upload-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let device_id = headers
+        .get("x-ferry-device-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let mut guard = state.pending_joins.lock().expect("pending joins mutex");
+    if let Some(entry) = guard.get(request_id) {
+        let authorized = (!token.is_empty() && ct_eq_hex(&entry.status_token, token))
+            || (!entry.device_id.is_empty() && entry.device_id == device_id);
+        if !authorized {
+            return err_resp(StatusCode::FORBIDDEN, "Not authorized");
+        }
+        guard.remove(request_id);
+    }
+    json_resp(
+        StatusCode::OK,
+        &serde_json::json!({ "status": "cancelled" }),
+    )
 }
 
 fn handle_offer(state: &ServerState, cfg: &Config, offer: OfferRequest) -> Response<Full<Bytes>> {

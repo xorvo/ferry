@@ -16,6 +16,10 @@ struct ContentView: View {
         server.pendingOffers.first
     }
 
+    private var activePendingJoin: PendingJoinRequest? {
+        activePendingOffer == nil ? server.pendingJoinRequests.first : nil
+    }
+
     var body: some View {
         TabView(selection: $selectedTab) {
             SendTabView(
@@ -34,7 +38,7 @@ struct ContentView: View {
 
             ReceiveTabView(store: store, server: server, toast: $statusToast)
                 .tabItem { Label("Receive", systemImage: "tray.and.arrow.down.fill") }
-                .badge(server.pendingOffers.count)
+                .badge(server.pendingOffers.count + server.pendingJoinRequests.count)
                 .tag(1)
 
             DevicesTabView(store: store, discovery: discovery, server: server, toast: $statusToast)
@@ -63,6 +67,30 @@ struct ContentView: View {
             if newID != nil {
                 FerryHaptics.warning()
             }
+        }
+        .onChange(of: server.pendingJoinRequests.first?.id) { _, newID in
+            if newID != nil {
+                FerryHaptics.warning()
+            }
+        }
+        .sheet(item: Binding(
+            get: { activePendingJoin },
+            set: { newVal in
+                if newVal == nil, let cur = activePendingJoin {
+                    server.respondToJoinRequest(id: cur.id, approve: false)
+                }
+            }
+        )) { req in
+            IncomingJoinRequestSheet(req: req, fleetName: store.effectiveFleetName) { approve in
+                if approve { FerryHaptics.success() } else { FerryHaptics.tap() }
+                server.respondToJoinRequest(id: req.id, approve: approve)
+                statusToast = FerryToast(
+                    kind: approve ? .success : .info,
+                    message: approve ? "Approved \(req.name) into \(store.effectiveFleetName)" : "Declined \(req.name)"
+                )
+            }
+            .presentationDetents([.medium])
+            .interactiveDismissDisabled()
         }
         .sheet(item: Binding(
             get: { activePendingOffer },
@@ -192,6 +220,76 @@ private struct IncomingOfferSheet: View {
         case .files: return "doc.badge.arrow.up"
         case .folder: return "folder.badge.plus"
         case .text: return "text.bubble.fill"
+        }
+    }
+}
+
+private struct IncomingJoinRequestSheet: View {
+    let req: PendingJoinRequest
+    let fleetName: String
+    let onDecide: (Bool) -> Void
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                VStack(spacing: 6) {
+                    Text("FLEET JOIN REQUEST")
+                        .font(.caption2.weight(.bold))
+                        .tracking(0.8)
+                        .foregroundStyle(FerryTheme.sub)
+                    Text("\(req.name) wants to join \"\(fleetName)\"")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(FerryTheme.ink)
+                        .multilineTextAlignment(.center)
+                    Text(req.platform.capitalized)
+                        .font(.caption)
+                        .foregroundStyle(FerryTheme.sub)
+                }
+                .padding(.top, 14)
+
+                VStack(spacing: 4) {
+                    Text("VERIFICATION CODE")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(FerryTheme.sub)
+                    Text(req.safetyCode)
+                        .font(.system(size: 34, weight: .bold, design: .monospaced))
+                        .foregroundStyle(FerryTheme.lime)
+                }
+                .padding(.horizontal, 26)
+                .padding(.vertical, 12)
+                .background(FerryTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(FerryTheme.lime.opacity(0.4), lineWidth: 1))
+
+                VStack(spacing: 10) {
+                    Button {
+                        onDecide(true)
+                    } label: {
+                        Text("Approve into Fleet")
+                            .font(.body.weight(.bold))
+                            .foregroundStyle(.black)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(FerryTheme.lime, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(FerryPressButtonStyle())
+
+                    Button(role: .destructive) {
+                        onDecide(false)
+                    } label: {
+                        Text("Decline")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(FerryPressButtonStyle())
+                }
+                .padding(.horizontal, 20)
+            }
+            .padding(.bottom, 16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(FerryTheme.canvas.ignoresSafeArea())
+            .navigationTitle("Fleet Join Request")
+            .navigationBarTitleDisplayMode(.inline)
         }
     }
 }

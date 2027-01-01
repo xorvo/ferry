@@ -1,7 +1,7 @@
 use crate::{
     crypto::{
-        FleetKey, Identity, client_tls_config, ct_eq_hex, decrypt_fleet_key, derive_join_keys,
-        mac_join, new_ephemeral_x25519, random_hex,
+        FleetKey, Identity, client_tls_config, ct_eq_hex, decrypt_fleet_bundle, decrypt_fleet_key,
+        derive_fleet_approve_key, derive_join_keys, mac_join, new_ephemeral_x25519, random_hex,
     },
     expiry,
     model::{
@@ -9,10 +9,11 @@ use crate::{
         valid_rel_path,
     },
     protocol::{
-        CommitItem, CommitRequest, CommitResponse, ErrorResponse, InfoResponse, ItemUploadResponse,
-        JoinFinishRequest, JoinFinishResponse, JoinStartRequest, JoinStartResponse, OfferItem,
-        OfferKind, OfferRequest, OfferResponse, PROTOCOL_VERSION, SavedItem,
-        TransferStatusResponse,
+        CommitItem, CommitRequest, CommitResponse, ErrorResponse, FleetBundle, FleetJoinRequest,
+        FleetJoinRequestResponse, FleetJoinStatusResponse, FleetPeersResponse, InfoResponse,
+        ItemUploadResponse, JoinFinishRequest, JoinFinishResponse, JoinStartRequest,
+        JoinStartResponse, OfferItem, OfferKind, OfferRequest, OfferResponse, PROTOCOL_VERSION,
+        SavedItem, TransferStatusResponse,
     },
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -626,6 +627,97 @@ impl ClientConn {
             "Decrypted fleet ID mismatch"
         );
         Ok(fleet_key)
+    }
+
+    pub async fn get_fleet_peers(&mut self) -> Result<FleetPeersResponse> {
+        let (status, body) = self
+            .send_request(Method::GET, "/v2/fleet/peers", empty_body(), None, None)
+            .await?;
+        Self::parse_json_or_err(status, &body)
+    }
+
+    pub async fn submit_fleet_join_request(
+        &mut self,
+        request_id: &str,
+        my_name: &str,
+        my_platform: &str,
+        client_pub_hex: &str,
+    ) -> Result<FleetJoinRequestResponse> {
+        let req = FleetJoinRequest {
+            request_id: request_id.to_owned(),
+            device_id: self.device_id.clone(),
+            name: my_name.to_owned(),
+            platform: my_platform.to_owned(),
+            client_ephemeral_pub: client_pub_hex.to_owned(),
+        };
+        let (status, body) = self
+            .send_request(
+                Method::POST,
+                "/v2/fleet/join-request",
+                json_body(&req)?,
+                Some("application/json"),
+                None,
+            )
+            .await?;
+        Self::parse_json_or_err(status, &body)
+    }
+
+    pub async fn poll_fleet_join_status(
+        &mut self,
+        request_id: &str,
+        status_token: &str,
+    ) -> Result<FleetJoinStatusResponse> {
+        let path = format!("/v2/fleet/join-request/{request_id}/status");
+        let (status, body) = self
+            .send_request(Method::GET, &path, empty_body(), None, Some(status_token))
+            .await?;
+        Self::parse_json_or_err(status, &body)
+    }
+
+    pub async fn cancel_fleet_join(&mut self, request_id: &str, status_token: &str) {
+        let path = format!("/v2/fleet/join-request/{request_id}");
+        let _ = self
+            .send_request(
+                Method::DELETE,
+                &path,
+                empty_body(),
+                None,
+                Some(status_token),
+            )
+            .await;
+    }
+
+    pub fn decrypt_approved_fleet_bundle(
+        &self,
+        request_id: &str,
+        client_secret: &x25519_dalek::StaticSecret,
+        resp: &FleetJoinStatusResponse,
+    ) -> Result<FleetBundle> {
+        let server_pub_hex = resp
+            .server_ephemeral_pub
+            .as_deref()
+            .context("Missing server ephemeral key")?;
+        let salt_hex = resp.salt.as_deref().context("Missing salt")?;
+        let nonce_hex = resp.nonce.as_deref().context("Missing nonce")?;
+        let ct_hex = resp.ciphertext.as_deref().context("Missing ciphertext")?;
+
+        let s_pub = hex::decode(server_pub_hex)?;
+        ensure!(s_pub.len() == 32, "Invalid server key length");
+        let mut s_arr = [0u8; 32];
+        s_arr.copy_from_slice(&s_pub);
+        let salt = hex::decode(salt_hex)?;
+        let shared = client_secret
+            .diffie_hellman(&X25519Public::from(s_arr))
+            .to_bytes();
+        let aead_key = derive_fleet_approve_key(&shared, &salt, &self.server_cert_fp, request_id)?;
+        let pt = decrypt_fleet_bundle(
+            &aead_key,
+            nonce_hex,
+            ct_hex,
+            &self.server_cert_fp,
+            request_id,
+        )?;
+        Ok(serde_json::from_slice(&pt)?)
     }
 }
 

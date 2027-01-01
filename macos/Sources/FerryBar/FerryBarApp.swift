@@ -57,6 +57,17 @@ final class FerryNotificationBridge: NSObject, UNUserNotificationCenterDelegate,
         UNUserNotificationCenter.current().add(req)
     }
 
+    func postPendingJoinRequest(_ join: PendingJoinSummary, fleetName: String) {
+        guard canUseUserNotifications else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Ferry Fleet · \(join.name)"
+        content.body = "Wants to join \"\(fleetName)\" (code \(join.safetyCode)) — click Ferry in the menu bar to approve"
+        content.sound = .default
+        content.userInfo = ["kind": "pending_join"]
+        let req = UNNotificationRequest(identifier: "ferry-join-\(join.requestID)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
+    }
+
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification,
@@ -97,6 +108,7 @@ final class FerryBarModel: ObservableObject {
     private var hasSeededNotifications = false
     private var seenReceivedIDs: Set<String> = []
     private var seenPendingOfferIDs: Set<String> = []
+    private var seenPendingJoinIDs: Set<String> = []
 
     init() {
         FerryNotificationBridge.shared.configure()
@@ -109,7 +121,9 @@ final class FerryBarModel: ObservableObject {
             while !Task.isCancelled {
                 guard let self else { break }
                 let snap = await self.fetchState()
-                let isBusy = !(snap?.activeTransfers.isEmpty ?? true) || !(snap?.pendingOffers.isEmpty ?? true)
+                let isBusy = !(snap?.activeTransfers.isEmpty ?? true)
+                    || !(snap?.pendingOffers.isEmpty ?? true)
+                    || !(snap?.pendingJoinRequests.isEmpty ?? true)
                 let delayNs: UInt64 = isBusy ? 250_000_000 : 1_000_000_000
                 try? await Task.sleep(nanoseconds: delayNs)
             }
@@ -161,6 +175,7 @@ final class FerryBarModel: ObservableObject {
             hasSeededNotifications = true
             seenReceivedIDs = Set(snap.recentReceived.map(\.id))
             seenPendingOfferIDs = Set(snap.pendingOffers.map(\.transferID))
+            seenPendingJoinIDs = Set(snap.pendingJoinRequests.map(\.requestID))
             return
         }
 
@@ -176,9 +191,17 @@ final class FerryBarModel: ObservableObject {
             seenPendingOfferIDs.insert(offer.transferID)
             FerryNotificationBridge.shared.postPendingOffer(offer)
         }
-        // Keep seenPendingOfferIDs bounded to active ones
         let activePending = Set(snap.pendingOffers.map(\.transferID))
         seenPendingOfferIDs.formIntersection(activePending)
+
+        // Post native notifications for new Fleet join requests
+        let fleetName = snap.fleetName ?? "My Fleet"
+        for join in snap.pendingJoinRequests where !seenPendingJoinIDs.contains(join.requestID) {
+            seenPendingJoinIDs.insert(join.requestID)
+            FerryNotificationBridge.shared.postPendingJoinRequest(join, fleetName: fleetName)
+        }
+        let activeJoins = Set(snap.pendingJoinRequests.map(\.requestID))
+        seenPendingJoinIDs.formIntersection(activeJoins)
     }
 
     func setPolicy(_ policy: DaemonPolicy) {
@@ -198,6 +221,40 @@ final class FerryBarModel: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 try c.respondOffer(transferID: id, decision: decision)
+                DispatchQueue.main.async { self.refresh() }
+            } catch {
+                DispatchQueue.main.async { self.lastError = error.localizedDescription }
+            }
+        }
+    }
+
+    func respondJoinRequest(_ id: String, approve: Bool) {
+        let c = client
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try c.respondJoinRequest(requestID: id, approve: approve)
+                DispatchQueue.main.async { self.refresh() }
+            } catch {
+                DispatchQueue.main.async { self.lastError = error.localizedDescription }
+            }
+        }
+    }
+
+    func updateFleetConfig(
+        fleetName: String? = nil,
+        fleetVisible: Bool? = nil,
+        canApproveJoins: Bool? = nil,
+        createIfMissing: Bool = false
+    ) {
+        let c = client
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try c.updateFleetConfig(
+                    fleetName: fleetName,
+                    fleetVisible: fleetVisible,
+                    canApproveJoins: canApproveJoins,
+                    createIfMissing: createIfMissing
+                )
                 DispatchQueue.main.async { self.refresh() }
             } catch {
                 DispatchQueue.main.async { self.lastError = error.localizedDescription }
@@ -293,7 +350,8 @@ struct FerryBarApp: App {
             .frame(width: 340)
         } label: {
             let active = model.snapshot?.activeTransfers.first
-            let pendingCount = model.snapshot?.pendingOffers.count ?? 0
+            let pendingCount = (model.snapshot?.pendingOffers.count ?? 0)
+                + (model.snapshot?.pendingJoinRequests.count ?? 0)
             HStack(spacing: 4) {
                 if let active {
                     Image(systemName: "arrow.down.circle.fill")
@@ -401,6 +459,51 @@ private struct MenuBarPopoverView: View {
                     }
                 }
 
+                // Pending Fleet join requests
+                if !snap.pendingJoinRequests.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("FLEET JOIN REQUEST")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.secondary)
+                        ForEach(snap.pendingJoinRequests) { req in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(req.name)
+                                        .font(.subheadline.weight(.semibold))
+                                    Spacer()
+                                    Text("Code \(req.safetyCode)")
+                                        .font(.caption.bold().monospaced())
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(.tint.opacity(0.18), in: Capsule())
+                                }
+                                Text("\(req.platform.capitalized) wants to join \"\(snap.fleetName ?? "My Fleet")\"")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                HStack(spacing: 8) {
+                                    Button("Approve") {
+                                        model.respondJoinRequest(req.requestID, approve: true)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+
+                                    Spacer()
+
+                                    Button("Decline") {
+                                        model.respondJoinRequest(req.requestID, approve: false)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(.red)
+                                    .font(.caption.weight(.medium))
+                                }
+                            }
+                            .padding(10)
+                            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+                        }
+                    }
+                }
+
                 // Pending incoming transfers (Ask mode)
                 if !snap.pendingOffers.isEmpty {
                     Divider()
@@ -448,6 +551,47 @@ private struct MenuBarPopoverView: View {
                             .padding(10)
                             .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
                         }
+                    }
+                }
+
+                Divider()
+
+                // Fleet configuration
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(snap.fleetID != nil ? "Fleet · \(snap.fleetName ?? "My Fleet")" : "Fleet")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if snap.fleetID == nil {
+                            Button("Create Fleet") {
+                                model.updateFleetConfig(
+                                    fleetName: "\(snap.name)'s Fleet",
+                                    fleetVisible: true,
+                                    canApproveJoins: true,
+                                    createIfMissing: true
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                        }
+                    }
+                    if snap.fleetID != nil {
+                        Toggle("Visible on LAN (allow join requests)", isOn: Binding(
+                            get: { snap.fleetVisible },
+                            set: { model.updateFleetConfig(fleetVisible: $0) }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .font(.caption)
+
+                        Toggle("This Mac can approve joins", isOn: Binding(
+                            get: { snap.canApproveJoins },
+                            set: { model.updateFleetConfig(canApproveJoins: $0) }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .font(.caption)
                     }
                 }
 

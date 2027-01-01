@@ -253,7 +253,14 @@ class ShareActivity : ComponentActivity() {
                                         sending = true
                                         errorMsg = null
                                         scope.launch {
-                                            val client = FerryClient(peer.host, peer.port, app.store.deviceId, app.store.fleetKey, 120L)
+                                            val client = FerryClient(
+                                                peer.host,
+                                                peer.port,
+                                                app.store.deviceId,
+                                                app.store.fleetKey,
+                                                120L,
+                                                FerryClient.socketFactoryForHost(this@ShareActivity, peer.host)
+                                            )
                                             try {
                                                 if (sharedUris.isNotEmpty()) {
                                                     val items = sharedUris.mapIndexed { idx, uri ->

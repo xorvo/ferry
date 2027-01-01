@@ -118,6 +118,20 @@ class FerryProtocolTest {
         val (nonceHex, ctHex) = FerryCrypto.encryptFleetKey(sAead, fk, certFp, sessionId)
         val decrypted = FerryCrypto.decryptFleetKey(cAead, nonceHex, ctHex, certFp, sessionId)
         assertEquals(fk.hex, decrypted.hex)
+
+        // Fleet request-to-join safety code + bundle encryption roundtrip
+        val reqId = FerryCrypto.randomHex(16)
+        val code1 = FerryCrypto.joinSafetyCode(FerryCrypto.toHex(clientPub), fk.fleetId)
+        val code2 = FerryCrypto.joinSafetyCode(FerryCrypto.toHex(clientPub), fk.fleetId)
+        assertEquals(4, code1.length)
+        assertEquals(code1, code2)
+
+        val approveKeyC = FerryCrypto.deriveFleetApproveKey(sharedC, salt, certFp, reqId)
+        val approveKeyS = FerryCrypto.deriveFleetApproveKey(sharedS, salt, certFp, reqId)
+        val bundlePlain = """{"fleet_key_hex":"${fk.hex}","fleet_name":"Horvo's Fleet"}""".toByteArray()
+        val (bNonce, bCt) = FerryCrypto.encryptFleetBundle(approveKeyS, bundlePlain, certFp, reqId)
+        val bOut = FerryCrypto.decryptFleetBundle(approveKeyC, bNonce, bCt, certFp, reqId)
+        assertEquals(String(bundlePlain), String(bOut))
     }
 
     @Test

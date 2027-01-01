@@ -20,10 +20,10 @@ val releaseKeyPassword = System.getenv("FERRY_KEY_PASSWORD")
 
 val appVersionCode = (System.getenv("FERRY_VERSION_CODE")
     ?: project.findProperty("FERRY_VERSION_CODE") as String?
-    ?: "2").toInt()
+    ?: "3").toInt()
 val appVersionName = System.getenv("FERRY_VERSION_NAME")
     ?: project.findProperty("FERRY_VERSION_NAME") as String?
-    ?: "0.2.0"
+    ?: "0.2.1"
 
 android {
     namespace = "com.xorvo.ferry"

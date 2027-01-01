@@ -10,7 +10,8 @@ use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    process::Command,
+    process::{Child, Command, Stdio},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -41,6 +42,11 @@ pub struct DiscoveredPeer {
     pub addr: SocketAddr,
     pub via: ReachVia,
     pub fleet_verified: bool,
+    pub fleet_id: Option<String>,
+    pub fleet_name: Option<String>,
+    pub fleet_visible: bool,
+    pub can_approve_joins: bool,
+    pub ips: Vec<String>,
     pub policy: Policy,
     pub inviting: bool,
     pub online: bool,
@@ -93,26 +99,88 @@ pub fn is_tailscale_ip(ip: IpAddr) -> bool {
     }
 }
 
+pub struct MdnsAdvParams<'a> {
+    pub name: &'a str,
+    pub fleet_id_prefix: Option<&'a str>,
+    pub fleet_name: Option<&'a str>,
+    pub fleet_visible: bool,
+    pub can_approve_joins: bool,
+    pub policy: Policy,
+    pub inviting: bool,
+}
+
+enum MdnsBackend {
+    #[cfg(target_os = "macos")]
+    MacDnsSd(Mutex<Option<Child>>),
+    MdnsSd {
+        daemon: ServiceDaemon,
+        fullname: String,
+        host: String,
+    },
+}
+
 pub struct MdnsAdvertiser {
-    daemon: ServiceDaemon,
-    fullname: String,
+    backend: MdnsBackend,
     instance: String,
-    host: String,
     port: u16,
     device_id: String,
 }
 
 impl MdnsAdvertiser {
-    pub fn start(
-        device_id: &str,
-        name: &str,
-        port: u16,
-        fleet_id_prefix: Option<&str>,
-        policy: Policy,
-        inviting: bool,
-    ) -> Result<Self> {
-        let daemon = ServiceDaemon::new()?;
-        let safe_name: String = name
+    fn build_props(&self, p: &MdnsAdvParams<'_>) -> HashMap<String, String> {
+        let mut props = HashMap::new();
+        props.insert("v".into(), "2".into());
+        props.insert("id".into(), self.device_id.clone());
+        props.insert("name".into(), p.name.to_owned());
+        props.insert("platform".into(), platform_name().to_owned());
+        props.insert("p".into(), p.policy.wire_name().to_owned());
+        if let Some(ts_ip) = local_ipv4_addrs()
+            .into_iter()
+            .find(|ip| is_tailscale_ip(IpAddr::V4(*ip)))
+        {
+            props.insert("ts".into(), ts_ip.to_string());
+        }
+        if let Some(fid) = p.fleet_id_prefix
+            && p.fleet_visible
+        {
+            props.insert("fleet".into(), fid.to_owned());
+            if let Some(fname) = p.fleet_name {
+                props.insert("fn".into(), fname.to_owned());
+            }
+            if p.can_approve_joins {
+                props.insert("ap".into(), "1".into());
+            }
+        }
+        if p.inviting {
+            props.insert("inv".into(), "1".into());
+        }
+        props
+    }
+
+    #[cfg(target_os = "macos")]
+    fn spawn_dns_sd(instance: &str, port: u16, props: &HashMap<String, String>) -> Result<Child> {
+        let mut cmd = Command::new("/usr/bin/dns-sd");
+        cmd.arg("-R")
+            .arg(instance)
+            .arg("_ferry._tcp")
+            .arg("local.")
+            .arg(port.to_string());
+        let mut keys: Vec<&String> = props.keys().collect();
+        keys.sort();
+        for k in keys {
+            if let Some(v) = props.get(k) {
+                cmd.arg(format!("{k}={v}"));
+            }
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Ok(cmd.spawn()?)
+    }
+
+    pub fn start(device_id: &str, port: u16, params: &MdnsAdvParams<'_>) -> Result<Self> {
+        let safe_name: String = params
+            .name
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
             .take(20)
@@ -123,24 +191,44 @@ impl MdnsAdvertiser {
         } else {
             format!("{safe_name}-{short_id}")
         };
+
+        #[cfg(target_os = "macos")]
+        {
+            let adv = Self {
+                backend: MdnsBackend::MacDnsSd(Mutex::new(None)),
+                instance: instance.clone(),
+                port,
+                device_id: device_id.to_owned(),
+            };
+            let props = adv.build_props(params);
+            if let Ok(child) = Self::spawn_dns_sd(&instance, port, &props) {
+                if let MdnsBackend::MacDnsSd(ref slot) = adv.backend
+                    && let Ok(mut guard) = slot.lock()
+                {
+                    *guard = Some(child);
+                }
+                return Ok(adv);
+            }
+        }
+
+        let daemon = ServiceDaemon::new()?;
         let host = format!("{instance}.local.");
         let ips: Vec<IpAddr> = local_ipv4_addrs()
             .into_iter()
             .filter(|ip| !is_tailscale_ip(IpAddr::V4(*ip)))
             .map(IpAddr::V4)
             .collect();
-        let mut props = HashMap::new();
-        props.insert("v".into(), "2".into());
-        props.insert("id".into(), device_id.to_owned());
-        props.insert("name".into(), name.to_owned());
-        props.insert("platform".into(), platform_name().to_owned());
-        props.insert("p".into(), policy.wire_name().to_owned());
-        if let Some(fid) = fleet_id_prefix {
-            props.insert("fleet".into(), fid.to_owned());
-        }
-        if inviting {
-            props.insert("inv".into(), "1".into());
-        }
+        let adv = Self {
+            backend: MdnsBackend::MdnsSd {
+                daemon,
+                fullname: String::new(),
+                host: host.clone(),
+            },
+            instance: instance.clone(),
+            port,
+            device_id: device_id.to_owned(),
+        };
+        let props = adv.build_props(params);
         let info = ServiceInfo::new(
             MDNS_SERVICE_TYPE,
             &instance,
@@ -150,56 +238,73 @@ impl MdnsAdvertiser {
             Some(props),
         )?;
         let fullname = info.get_fullname().to_owned();
-        daemon.register(info)?;
-        Ok(Self {
-            daemon,
-            fullname,
-            instance,
-            host,
-            port,
-            device_id: device_id.to_owned(),
-        })
+        if let MdnsBackend::MdnsSd { daemon, .. } = &adv.backend {
+            daemon.register(info)?;
+        }
+        let mut adv = adv;
+        if let MdnsBackend::MdnsSd {
+            fullname: ref mut fn_slot,
+            ..
+        } = adv.backend
+        {
+            *fn_slot = fullname;
+        }
+        Ok(adv)
     }
 
-    pub fn update(
-        &self,
-        name: &str,
-        fleet_id_prefix: Option<&str>,
-        policy: Policy,
-        inviting: bool,
-    ) {
-        let ips: Vec<IpAddr> = local_ipv4_addrs()
-            .into_iter()
-            .filter(|ip| !is_tailscale_ip(IpAddr::V4(*ip)))
-            .map(IpAddr::V4)
-            .collect();
-        let mut props = HashMap::new();
-        props.insert("v".into(), "2".into());
-        props.insert("id".into(), self.device_id.clone());
-        props.insert("name".into(), name.to_owned());
-        props.insert("platform".into(), platform_name().to_owned());
-        props.insert("p".into(), policy.wire_name().to_owned());
-        if let Some(fid) = fleet_id_prefix {
-            props.insert("fleet".into(), fid.to_owned());
-        }
-        if inviting {
-            props.insert("inv".into(), "1".into());
-        }
-        if let Ok(info) = ServiceInfo::new(
-            MDNS_SERVICE_TYPE,
-            &self.instance,
-            &self.host,
-            ips.as_slice(),
-            self.port,
-            Some(props),
-        ) {
-            let _ = self.daemon.register(info);
+    pub fn update(&self, params: &MdnsAdvParams<'_>) {
+        let props = self.build_props(params);
+        match &self.backend {
+            #[cfg(target_os = "macos")]
+            MdnsBackend::MacDnsSd(slot) => {
+                if let Ok(mut guard) = slot.lock() {
+                    if let Some(mut old) = guard.take() {
+                        let _ = old.kill();
+                        let _ = old.wait();
+                    }
+                    if let Ok(child) = Self::spawn_dns_sd(&self.instance, self.port, &props) {
+                        *guard = Some(child);
+                    }
+                }
+            }
+            MdnsBackend::MdnsSd { daemon, host, .. } => {
+                let ips: Vec<IpAddr> = local_ipv4_addrs()
+                    .into_iter()
+                    .filter(|ip| !is_tailscale_ip(IpAddr::V4(*ip)))
+                    .map(IpAddr::V4)
+                    .collect();
+                if let Ok(info) = ServiceInfo::new(
+                    MDNS_SERVICE_TYPE,
+                    &self.instance,
+                    host,
+                    ips.as_slice(),
+                    self.port,
+                    Some(props),
+                ) {
+                    let _ = daemon.register(info);
+                }
+            }
         }
     }
 
     pub fn stop(self) {
-        let _ = self.daemon.unregister(&self.fullname);
-        let _ = self.daemon.shutdown();
+        match self.backend {
+            #[cfg(target_os = "macos")]
+            MdnsBackend::MacDnsSd(slot) => {
+                if let Ok(mut guard) = slot.lock()
+                    && let Some(mut child) = guard.take()
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            MdnsBackend::MdnsSd {
+                daemon, fullname, ..
+            } => {
+                let _ = daemon.unregister(&fullname);
+                let _ = daemon.shutdown();
+            }
+        }
     }
 }
 
@@ -258,6 +363,14 @@ fn browse_mdns_blocking(window: Duration) -> Vec<SocketAddr> {
                 let port = info.get_port();
                 for ip in info.get_addresses_v4() {
                     let sa = SocketAddr::new(IpAddr::V4(*ip), port);
+                    if !addrs.contains(&sa) {
+                        addrs.push(sa);
+                    }
+                }
+                if let Some(ts_str) = info.get_property_val_str("ts")
+                    && let Ok(ts_ip) = ts_str.parse::<Ipv4Addr>()
+                {
+                    let sa = SocketAddr::new(IpAddr::V4(ts_ip), port);
                     if !addrs.contains(&sa) {
                         addrs.push(sa);
                     }
@@ -352,6 +465,11 @@ pub async fn discover_peers(
             addr,
             via,
             fleet_verified: verified,
+            fleet_id: info.fleet_id.clone(),
+            fleet_name: info.fleet_name.clone(),
+            fleet_visible: info.fleet_visible,
+            can_approve_joins: info.can_approve_joins,
+            ips: info.ips.clone(),
             policy: info.policy,
             inviting: info.inviting,
             online: true,
@@ -360,11 +478,20 @@ pub async fn discover_peers(
             default_dest,
         };
         if verified {
+            let mut cached_addrs = vec![addr];
+            for ip_str in &info.ips {
+                if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
+                    let sa = SocketAddr::new(IpAddr::V4(ip), addr.port());
+                    if !cached_addrs.contains(&sa) {
+                        cached_addrs.push(sa);
+                    }
+                }
+            }
             let _ = PeerCache::upsert(CachedPeer {
                 device_id: info.device_id.clone(),
                 name: info.name.clone(),
                 platform: info.platform.clone(),
-                addrs: vec![addr],
+                addrs: cached_addrs,
                 last_seen: expiry::now().unwrap_or(0),
                 folders: info.folders.clone(),
                 temporary: info.temporary,
@@ -394,6 +521,11 @@ pub async fn discover_peers(
                         addr,
                         via: ReachVia::Cached,
                         fleet_verified: true,
+                        fleet_id: None,
+                        fleet_name: None,
+                        fleet_visible: false,
+                        can_approve_joins: false,
+                        ips: cached.addrs.iter().map(|a| a.ip().to_string()).collect(),
                         policy: Policy::FleetOnly,
                         inviting: false,
                         online: false,

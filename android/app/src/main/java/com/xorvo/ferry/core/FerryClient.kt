@@ -1,5 +1,8 @@
 package com.xorvo.ferry.core
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -12,12 +15,14 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
+import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
 import java.io.InputStream
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.SocketFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
 
@@ -64,7 +69,8 @@ class FerryClient(
     private val port: Int,
     private val deviceId: String,
     private val fleetKey: FleetKey?,
-    timeoutSec: Long = 15L
+    timeoutSec: Long = 15L,
+    socketFactory: SocketFactory? = null
 ) {
     private val capturedCertFp = AtomicReference<String?>(null)
     private val cancelled = AtomicBoolean(false)
@@ -83,7 +89,7 @@ class FerryClient(
         val sslContext = SSLContext.getInstance("TLS")
         sslContext.init(null, arrayOf(trustManager), SecureRandom())
 
-        http = OkHttpClient.Builder()
+        val builder = OkHttpClient.Builder()
             .sslSocketFactory(sslContext.socketFactory, trustManager)
             .hostnameVerifier { _, session ->
                 // Always capture actual leaf certificate from the active TLS session (even on resumed sessions)
@@ -97,7 +103,10 @@ class FerryClient(
             .readTimeout(timeoutSec, TimeUnit.SECONDS)
             .writeTimeout(600L, TimeUnit.SECONDS)
             .callTimeout(0L, TimeUnit.SECONDS)
-            .build()
+        if (socketFactory != null) {
+            builder.socketFactory(socketFactory)
+        }
+        http = builder.build()
     }
 
     fun cancel() {
@@ -513,8 +522,106 @@ class FerryClient(
         fleetKey
     }
 
+    suspend fun getFleetPeers(): FleetPeersResponse = withContext(Dispatchers.IO) {
+        val fp = ensureCertFp()
+        val req = Request.Builder()
+            .url("${baseUrl()}/v2/fleet/peers")
+            .get()
+            .apply { applyAuth(this, "GET", "/v2/fleet/peers", fp) }
+            .build()
+        executeJson(req)
+    }
+
+    suspend fun submitFleetJoinRequest(
+        requestId: String,
+        myName: String,
+        clientPubHex: String
+    ): Pair<FleetJoinRequestResponse, String> = withContext(Dispatchers.IO) {
+        val fp = ensureCertFp()
+        val body = FerryJson.encodeToString(
+            FleetJoinRequest(
+                requestId = requestId,
+                deviceId = deviceId,
+                name = myName,
+                platform = "android",
+                clientEphemeralPub = clientPubHex
+            )
+        ).toRequestBody(JSON_MEDIA)
+        val req = Request.Builder()
+            .url("${baseUrl()}/v2/fleet/join-request")
+            .post(body)
+            .build()
+        val resp: FleetJoinRequestResponse = executeJson(req)
+        resp to fp
+    }
+
+    suspend fun pollFleetJoinStatus(requestId: String, statusToken: String): FleetJoinStatusResponse =
+        withContext(Dispatchers.IO) {
+            val path = "/v2/fleet/join-request/$requestId/status"
+            val req = Request.Builder()
+                .url("${baseUrl()}$path")
+                .get()
+                .header("X-Ferry-Device-Id", deviceId)
+                .header("X-Ferry-Upload-Token", statusToken)
+                .build()
+            executeJson(req)
+        }
+
+    suspend fun cancelFleetJoin(requestId: String, statusToken: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            val path = "/v2/fleet/join-request/$requestId"
+            val req = Request.Builder()
+                .url("${baseUrl()}$path")
+                .delete()
+                .header("X-Ferry-Device-Id", deviceId)
+                .header("X-Ferry-Upload-Token", statusToken)
+                .build()
+            http.newCall(req).execute().close()
+        }
+    }
+
+    fun decryptApprovedBundle(
+        requestId: String,
+        serverCertFp: String,
+        clientPriv: X25519PrivateKeyParameters,
+        status: FleetJoinStatusResponse
+    ): FleetBundle {
+        val serverPub = FerryCrypto.fromHex(status.serverEphemeralPub.orEmpty())
+            ?: throw FerryCryptoException("Missing server ephemeral key")
+        val salt = FerryCrypto.fromHex(status.salt.orEmpty())
+            ?: throw FerryCryptoException("Missing salt")
+        val shared = FerryCrypto.x25519SharedSecret(clientPriv, serverPub)
+        val aeadKey = FerryCrypto.deriveFleetApproveKey(shared, salt, serverCertFp, requestId)
+        val pt = FerryCrypto.decryptFleetBundle(
+            aeadKey = aeadKey,
+            nonceHex = status.nonce.orEmpty(),
+            ciphertextHex = status.ciphertext.orEmpty(),
+            serverCertFp = serverCertFp,
+            requestId = requestId
+        )
+        return FerryJson.decodeFromString(String(pt, Charsets.UTF_8))
+    }
+
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         private val OCTET_MEDIA = "application/octet-stream".toMediaType()
+
+        /**
+         * Returns the active Wi-Fi Network's SocketFactory for private LAN IPs so Tailscale
+         * Exit Nodes don't intercept local LAN traffic. Returns null for Tailscale/public IPs.
+         */
+        @Suppress("DEPRECATION")
+        fun socketFactoryForHost(context: Context, host: String): SocketFactory? {
+            if (!FerryValidation.isPrivateLanIp(host)) return null
+            return runCatching {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                cm.allNetworks.firstOrNull { net ->
+                    val caps = cm.getNetworkCapabilities(net)
+                    caps != null &&
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                }?.socketFactory
+            }.getOrNull()
+        }
     }
 }

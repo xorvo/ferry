@@ -371,6 +371,95 @@ fn ask_mode_accept_decline_and_auto_trust() {
     );
 }
 
+#[test]
+fn fleet_visibility_approver_and_request_to_join() {
+    let approver = Node::new("approver");
+    approver.ok(&["fleet", "create", "Horvo Home"]);
+    approver.ok(&["fleet", "approver", "on"]);
+    let (_d, addr_str) = approver.start_daemon(free_port());
+    let addr: std::net::SocketAddr = addr_str.parse().unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let requester_id = ferry::crypto::random_hex(16);
+        let mut conn = ferry::client::ClientConn::connect(
+            addr,
+            requester_id.clone(),
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+
+        // 1. Visible fleet advertises fleet_name and can_approve_joins
+        let (info, verified) = conn.get_info().await.unwrap();
+        assert!(!verified);
+        assert!(info.fleet_visible);
+        assert!(info.can_approve_joins);
+        assert_eq!(info.fleet_name.as_deref(), Some("Horvo Home"));
+        let fleet_id = info.fleet_id.clone().unwrap();
+
+        // 2. Submit join request with ephemeral X25519 key
+        let req_id = ferry::crypto::random_hex(16);
+        let (c_secret, c_pub) = ferry::crypto::new_ephemeral_x25519();
+        let c_pub_hex = hex::encode(c_pub);
+        let expected_code = ferry::crypto::join_safety_code(&c_pub_hex, &fleet_id);
+        let join_resp = conn
+            .submit_fleet_join_request(&req_id, "Galaxy Fold", "android", &c_pub_hex)
+            .await
+            .unwrap();
+        assert_eq!(join_resp.status, "pending");
+        assert_eq!(join_resp.safety_code, expected_code);
+
+        // 3. Approve from the approver CLI
+        approver.ok(&["fleet", "approve", &req_id[..8]]);
+
+        // 4. Poll status and decrypt the FleetBundle (key + name + known_peers)
+        let status_resp = conn
+            .poll_fleet_join_status(&req_id, &join_resp.status_token)
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status, "approved");
+        let bundle = conn
+            .decrypt_approved_fleet_bundle(&req_id, &c_secret, &status_resp)
+            .unwrap();
+        assert_eq!(bundle.fleet_name, "Horvo Home");
+        assert!(bundle.fleet_visible);
+        assert!(!bundle.known_peers.is_empty());
+
+        // 5. Using the decrypted FleetKey, authenticate and fetch /v2/fleet/peers
+        let fk = ferry::crypto::FleetKey::from_hex(&bundle.fleet_key_hex).unwrap();
+        let mut authed = ferry::client::ClientConn::connect(
+            addr,
+            requester_id,
+            Some(fk),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let (_, verified2) = authed.get_info().await.unwrap();
+        assert!(verified2);
+        let peers_resp = authed.get_fleet_peers().await.unwrap();
+        assert_eq!(peers_resp.fleet_name, "Horvo Home");
+        assert!(!peers_resp.peers.is_empty());
+
+        // 6. Hiding the fleet suppresses fleet_name and blocks join requests
+        approver.ok(&["fleet", "visibility", "hidden"]);
+        let mut unauth = ferry::client::ClientConn::connect(
+            addr,
+            ferry::crypto::random_hex(16),
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let (hidden_info, _) = unauth.get_info().await.unwrap();
+        assert!(!hidden_info.fleet_visible);
+        assert!(!hidden_info.can_approve_joins);
+        assert_eq!(hidden_info.fleet_name, None);
+    });
+}
+
 fn wait_for_pending_id(receiver: &Node) -> String {
     for _ in 0..100 {
         let out = receiver.ok(&["pending"]);

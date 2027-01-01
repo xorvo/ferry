@@ -287,6 +287,72 @@ public enum FerryCrypto {
         return Data(mac).hexString
     }
 
+    public static func joinSafetyCode(clientPubHex: String, fleetID: String) -> String {
+        let digest = Data(SHA256.hash(data: Data("ferry-v2-join-code|\(clientPubHex)|\(fleetID)".utf8)))
+        let val = (UInt32(digest[0]) << 24) | (UInt32(digest[1]) << 16) | (UInt32(digest[2]) << 8) | UInt32(digest[3])
+        return String(format: "%04u", val % 10_000)
+    }
+
+    public static func deriveFleetApproveKey(
+        sharedSecret: Data,
+        salt: Data,
+        serverCertFP: String,
+        requestID: String
+    ) -> Data {
+        let info = Data("ferry-v2-fleet-approve|\(serverCertFP)|\(requestID)".utf8)
+        let okm = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: sharedSecret),
+            salt: salt,
+            info: info,
+            outputByteCount: 32
+        )
+        return okm.withUnsafeBytes { Data($0) }
+    }
+
+    public static func encryptFleetBundle(
+        aeadKey: Data,
+        plaintext: Data,
+        serverCertFP: String,
+        requestID: String
+    ) throws -> (nonceHex: String, ciphertextHex: String) {
+        let nonceBytes = try randomBytes(12)
+        let nonce = try AES.GCM.Nonce(data: nonceBytes)
+        let aad = Data("ferry-v2-fleet-bundle|\(serverCertFP)|\(requestID)".utf8)
+        let sealed = try AES.GCM.seal(
+            plaintext,
+            using: SymmetricKey(data: aeadKey),
+            nonce: nonce,
+            authenticating: aad
+        )
+        var combined = Data(capacity: sealed.ciphertext.count + sealed.tag.count)
+        combined.append(sealed.ciphertext)
+        combined.append(sealed.tag)
+        return (nonceBytes.hexString, combined.hexString)
+    }
+
+    public static func decryptFleetBundle(
+        aeadKey: Data,
+        nonceHex: String,
+        ciphertextHex: String,
+        serverCertFP: String,
+        requestID: String
+    ) throws -> Data {
+        guard let nonceBytes = Data(hex: nonceHex), nonceBytes.count == 12,
+              let combined = Data(hex: ciphertextHex), combined.count > 16 else {
+            throw FerryCryptoError.decryptionFailed
+        }
+        let ct = combined.prefix(combined.count - 16)
+        let tag = combined.suffix(16)
+        let nonce = try AES.GCM.Nonce(data: nonceBytes)
+        let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ct, tag: tag)
+        let aad = Data("ferry-v2-fleet-bundle|\(serverCertFP)|\(requestID)".utf8)
+        do {
+            return try AES.GCM.open(box, using: SymmetricKey(data: aeadKey), authenticating: aad)
+        } catch {
+            throw FerryCryptoError.decryptionFailed
+        }
+    }
+
     public static func encryptFleetKey(
         aeadKey: Data,
         fleetKey: FleetKey,

@@ -13,6 +13,9 @@ public final class FerryStore: ObservableObject {
         public var port: UInt16
         public var policy: FerryPolicy
         public var fleetKeyHex: String?
+        public var fleetName: String?
+        public var fleetVisible: Bool?
+        public var canApproveJoins: Bool?
         public var blockedDevices: Set<String>
         public var cachedPeers: [String: CachedPeer]
         public var manualHosts: [String] // e.g. ["100.65.53.24:7337"]
@@ -58,6 +61,9 @@ public final class FerryStore: ObservableObject {
                 port: FerryConstants.defaultPort,
                 policy: .ask,
                 fleetKeyHex: nil,
+                fleetName: nil,
+                fleetVisible: true,
+                canApproveJoins: true,
                 blockedDevices: [],
                 cachedPeers: [:],
                 manualHosts: [],
@@ -82,13 +88,102 @@ public final class FerryStore: ObservableObject {
         return try? FleetKey.fromHex(hex)
     }
 
+    public var effectiveFleetName: String {
+        let raw = state.fleetName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? "My Fleet" : raw
+    }
+
+    public var fleetVisible: Bool { state.fleetVisible ?? true }
+    public var canApproveJoins: Bool { state.canApproveJoins ?? true }
+
     public var deviceID: String { state.deviceID }
     public var deviceName: String { state.deviceName }
     public var port: UInt16 { state.port }
     public var policy: FerryPolicy { state.policy }
 
     public func setFleetKey(_ key: FleetKey?) {
-        mutate { $0.fleetKeyHex = key?.hex }
+        mutate {
+            $0.fleetKeyHex = key?.hex
+            if key == nil { $0.fleetName = nil }
+        }
+    }
+
+    @discardableResult
+    public func createFleet(name: String, visible: Bool = true) -> FleetKey? {
+        let key = fleetKey ?? (try? FleetKey.generate())
+        guard let key else { return nil }
+        let clean = Self.cleanDeviceName(name)
+        mutate {
+            $0.fleetKeyHex = key.hex
+            $0.fleetName = clean.isEmpty ? "My Fleet" : clean
+            $0.fleetVisible = visible
+            $0.canApproveJoins = true
+        }
+        return key
+    }
+
+    public func setFleetName(_ name: String) {
+        let clean = Self.cleanDeviceName(name)
+        guard !clean.isEmpty else { return }
+        mutate { $0.fleetName = clean }
+    }
+
+    public func setFleetVisible(_ visible: Bool) {
+        mutate { $0.fleetVisible = visible }
+    }
+
+    public func setCanApproveJoins(_ can: Bool) {
+        mutate { $0.canApproveJoins = can }
+    }
+
+    public func adoptFleetBundle(_ bundle: FleetBundle) throws {
+        let fk = try FleetKey.fromHex(bundle.fleetKeyHex)
+        let now = UInt64(Date().timeIntervalSince1970)
+        mutate { st in
+            st.fleetKeyHex = fk.hex
+            let cleanName = Self.cleanDeviceName(bundle.fleetName)
+            st.fleetName = cleanName.isEmpty ? (st.fleetName ?? "My Fleet") : cleanName
+            st.fleetVisible = bundle.fleetVisible
+            for p in bundle.knownPeers where p.deviceID != st.deviceID && !p.endpoints.isEmpty {
+                var eps = p.endpoints
+                if let existing = st.cachedPeers[p.deviceID] {
+                    for e in existing.endpoints where !eps.contains(e) { eps.append(e) }
+                }
+                st.cachedPeers[p.deviceID] = CachedPeer(
+                    deviceID: p.deviceID,
+                    name: p.name,
+                    platform: p.platform,
+                    endpoints: Array(eps.prefix(8)),
+                    lastSeen: now,
+                    folders: st.cachedPeers[p.deviceID]?.folders ?? ["Inbox"],
+                    temporary: st.cachedPeers[p.deviceID]?.temporary ?? true
+                )
+            }
+        }
+    }
+
+    public func mergeFleetPeers(_ resp: FleetPeersResponse) {
+        let now = UInt64(Date().timeIntervalSince1970)
+        mutate { st in
+            if (st.fleetName ?? "").isEmpty && !resp.fleetName.isEmpty {
+                st.fleetName = resp.fleetName
+            }
+            for p in resp.peers where p.deviceID != st.deviceID && !p.endpoints.isEmpty {
+                var eps = p.endpoints
+                if let existing = st.cachedPeers[p.deviceID] {
+                    for e in existing.endpoints where !eps.contains(e) { eps.append(e) }
+                }
+                st.cachedPeers[p.deviceID] = CachedPeer(
+                    deviceID: p.deviceID,
+                    name: p.name,
+                    platform: p.platform,
+                    endpoints: Array(eps.prefix(8)),
+                    lastSeen: now,
+                    folders: st.cachedPeers[p.deviceID]?.folders ?? ["Inbox"],
+                    temporary: st.cachedPeers[p.deviceID]?.temporary ?? true
+                )
+            }
+        }
     }
 
     @discardableResult

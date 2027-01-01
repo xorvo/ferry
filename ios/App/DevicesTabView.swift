@@ -11,10 +11,13 @@ struct DevicesTabView: View {
     @State private var showPinSheet = false
     @State private var showInviteSheet = false
     @State private var showRenameAlert = false
+    @State private var showCreateFleet = false
+    @State private var showRenameFleetAlert = false
     @State private var showAddHost = false
     @State private var showUnpairConfirm = false
     @State private var tokenDraft = ""
     @State private var renameDraft = ""
+    @State private var fleetNameDraft = ""
 
     var body: some View {
         NavigationStack {
@@ -74,20 +77,72 @@ struct DevicesTabView: View {
                             .font(.title3)
                             .foregroundStyle(store.fleetKey != nil ? FerryTheme.lime : FerryTheme.sub)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(store.fleetKey != nil ? "Paired with My Devices" : "Not Paired Yet")
+                            Text(store.fleetKey != nil ? store.effectiveFleetName : "Not in a Fleet Yet")
                                 .font(.subheadline.weight(.semibold))
                             if let fk = store.fleetKey {
                                 Text("Fleet \(fk.fleetID.prefix(12)) · Auto-accept enabled")
                                     .font(.caption.monospaced())
                                     .foregroundStyle(FerryTheme.sub)
                             } else {
-                                Text("Pair once to send & receive without prompts")
+                                Text("Request to join a visible Fleet on Send, or create one below")
                                     .font(.caption)
                                     .foregroundStyle(FerryTheme.sub)
                             }
                         }
                     }
                     .padding(.vertical, 2)
+
+                    if store.fleetKey == nil {
+                        Button {
+                            FerryHaptics.tap()
+                            showCreateFleet = true
+                        } label: {
+                            Label("Create a New Fleet", systemImage: "plus.circle.fill")
+                        }
+                    } else {
+                        Button {
+                            fleetNameDraft = store.effectiveFleetName
+                            showRenameFleetAlert = true
+                        } label: {
+                            HStack {
+                                Label("Fleet Name", systemImage: "pencil")
+                                    .foregroundStyle(FerryTheme.ink)
+                                Spacer()
+                                Text(store.effectiveFleetName)
+                                    .foregroundStyle(FerryTheme.sub)
+                            }
+                        }
+
+                        Toggle(isOn: Binding(
+                            get: { store.fleetVisible },
+                            set: {
+                                store.setFleetVisible($0)
+                                server.refreshBonjour()
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Fleet Visible on LAN & Tailscale")
+                                Text("Allow new devices to request to join")
+                                    .font(.caption)
+                                    .foregroundStyle(FerryTheme.sub)
+                            }
+                        }
+
+                        Toggle(isOn: Binding(
+                            get: { store.canApproveJoins },
+                            set: {
+                                store.setCanApproveJoins($0)
+                                server.refreshBonjour()
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("This iPhone Can Approve Joins")
+                                Text("Prompt here when a device requests to join")
+                                    .font(.caption)
+                                    .foregroundStyle(FerryTheme.sub)
+                            }
+                        }
+                    }
 
                     Button {
                         FerryHaptics.tap()
@@ -122,13 +177,13 @@ struct DevicesTabView: View {
                         Button(role: .destructive) {
                             showUnpairConfirm = true
                         } label: {
-                            Label("Leave / Reset Pairing Key", systemImage: "shield.slash")
+                            Label("Leave / Reset Fleet", systemImage: "shield.slash")
                         }
                     }
                 } header: {
-                    Text("My Devices (Auto-Accept)")
+                    Text("Fleet (Auto-Accept)")
                 } footer: {
-                    Text("You can also pair effortlessly by sending a file to an Ask device and tapping “Accept & Always Trust” there once.")
+                    Text("Visible Fleets let your new devices request to join and get approved from any approver device. Hidden Fleets require QR or PIN.")
                 }
 
                 Section {
@@ -198,6 +253,24 @@ struct DevicesTabView: View {
                     showSuccess("Renamed to \(store.deviceName)")
                 }
                 Button("Cancel", role: .cancel) {}
+            }
+            .alert("Rename Fleet", isPresented: $showRenameFleetAlert) {
+                TextField("Fleet name", text: $fleetNameDraft)
+                Button("Save") {
+                    store.setFleetName(fleetNameDraft)
+                    server.refreshBonjour()
+                    showSuccess("Fleet renamed to \"\(store.effectiveFleetName)\"")
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+            .sheet(isPresented: $showCreateFleet) {
+                CreateFleetSheet(defaultName: "\(store.deviceName)'s Fleet") { name, visible in
+                    store.createFleet(name: name, visible: visible)
+                    server.refreshBonjour()
+                    discovery.refresh()
+                    showSuccess("Created Fleet \"\(name)\"")
+                }
+                .presentationDetents([.medium])
             }
             .alert("Reset Pairing Key?", isPresented: $showUnpairConfirm) {
                 Button("Reset", role: .destructive) {

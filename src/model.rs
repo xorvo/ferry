@@ -250,6 +250,12 @@ pub struct Config {
     #[serde(default)]
     pub fleet_key: Option<String>,
     #[serde(default)]
+    pub fleet_name: Option<String>,
+    #[serde(default = "default_fleet_visible")]
+    pub fleet_visible: bool,
+    #[serde(default = "default_can_approve_joins")]
+    pub can_approve_joins: bool,
+    #[serde(default)]
     pub folders: BTreeMap<String, PathBuf>,
     #[serde(default)]
     pub defaults: BTreeMap<String, Destination>,
@@ -261,6 +267,14 @@ fn default_port() -> u16 {
     DEFAULT_PORT
 }
 
+fn default_fleet_visible() -> bool {
+    true
+}
+
+fn default_can_approve_joins() -> bool {
+    crate::desktop::has_gui_session()
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -268,6 +282,9 @@ impl Default for Config {
             port: DEFAULT_PORT,
             policy: Policy::default_for_session(),
             fleet_key: None,
+            fleet_name: None,
+            fleet_visible: default_fleet_visible(),
+            can_approve_joins: default_can_approve_joins(),
             folders: BTreeMap::new(),
             defaults: BTreeMap::new(),
             blocked_devices: BTreeSet::new(),
@@ -276,6 +293,14 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn effective_fleet_name(&self) -> String {
+        self.fleet_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "My Fleet".to_owned())
+    }
     pub fn read() -> Result<Self> {
         let path = state()?.join("config.json");
         let cfg: Self = match File::open(&path) {

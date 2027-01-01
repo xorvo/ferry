@@ -11,6 +11,14 @@ pub struct InfoResponse {
     pub platform: String,
     pub cert_fp: String,
     pub fleet_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_name: Option<String>,
+    #[serde(default)]
+    pub fleet_visible: bool,
+    #[serde(default)]
+    pub can_approve_joins: bool,
+    #[serde(default)]
+    pub ips: Vec<String>,
     pub folders: Vec<String>,
     pub temporary: bool,
     pub policy: Policy,
@@ -198,6 +206,77 @@ pub struct ActiveTransferProgress {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetPeerInfo {
+    pub device_id: String,
+    pub name: String,
+    pub platform: String,
+    pub endpoints: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetBundle {
+    pub fleet_key_hex: String,
+    pub fleet_name: String,
+    #[serde(default = "default_true")]
+    pub fleet_visible: bool,
+    #[serde(default)]
+    pub known_peers: Vec<FleetPeerInfo>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetPeersResponse {
+    pub fleet_name: String,
+    pub fleet_visible: bool,
+    pub peers: Vec<FleetPeerInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetJoinRequest {
+    pub request_id: String,
+    pub device_id: String,
+    pub name: String,
+    pub platform: String,
+    pub client_ephemeral_pub: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetJoinRequestResponse {
+    pub status: String,
+    pub request_id: String,
+    pub status_token: String,
+    pub safety_code: String,
+    pub poll_after_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetJoinStatusResponse {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_ephemeral_pub: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ciphertext: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingJoinSummary {
+    pub request_id: String,
+    pub device_id: String,
+    pub name: String,
+    pub platform: String,
+    pub safety_code: String,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStateSnapshot {
     pub device_id: String,
     pub name: String,
@@ -205,6 +284,12 @@ pub struct DaemonStateSnapshot {
     pub policy: Policy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fleet_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_name: Option<String>,
+    #[serde(default = "default_true")]
+    pub fleet_visible: bool,
+    #[serde(default = "default_true")]
+    pub can_approve_joins: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fleet_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -215,6 +300,8 @@ pub struct DaemonStateSnapshot {
     pub folders: Vec<String>,
     pub inbox_path: String,
     pub pending_offers: Vec<PendingOfferSummary>,
+    #[serde(default)]
+    pub pending_join_requests: Vec<PendingJoinSummary>,
     #[serde(default)]
     pub active_transfers: Vec<ActiveTransferProgress>,
     pub recent_received: Vec<RecentReceived>,
@@ -238,8 +325,22 @@ pub enum ControlRequest {
         transfer_id: String,
         decision: OfferDecision,
     },
+    RespondJoinRequest {
+        request_id: String,
+        approve: bool,
+    },
     SetPolicy {
         policy: Policy,
+    },
+    UpdateFleetConfig {
+        #[serde(default)]
+        fleet_name: Option<String>,
+        #[serde(default)]
+        fleet_visible: Option<bool>,
+        #[serde(default)]
+        can_approve_joins: Option<bool>,
+        #[serde(default)]
+        create_if_missing: bool,
     },
 }
 

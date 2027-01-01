@@ -15,6 +15,7 @@ public final class FerryServer: ObservableObject {
     @Published public private(set) var statusMessage: String = "Stopped"
     @Published public private(set) var lastError: String?
     @Published public private(set) var pendingOffers: [PendingIncomingOffer] = []
+    @Published public private(set) var pendingJoinRequests: [PendingJoinRequest] = []
     @Published public private(set) var incomingTransfer: IncomingProgress?
     @Published public private(set) var lastArrival: ReceivedRecord?
 
@@ -42,6 +43,11 @@ public final class FerryServer: ObservableObject {
                 onPendingChanged: { [weak self] offers in
                     Task { @MainActor [weak self] in
                         self?.pendingOffers = offers
+                    }
+                },
+                onPendingJoinsChanged: { [weak self] joins in
+                    Task { @MainActor [weak self] in
+                        self?.pendingJoinRequests = joins
                     }
                 },
                 onIncomingProgress: { [weak self] prog in
@@ -148,6 +154,10 @@ public final class FerryServer: ObservableObject {
         }
     }
 
+    public func respondToJoinRequest(id: String, approve: Bool) {
+        engine.resolvePendingJoin(requestID: id, approve: approve)
+    }
+
     public func closeInvite() {
         engine.closeInvite()
         activeInvitePin = nil
@@ -171,8 +181,15 @@ public final class FerryServer: ObservableObject {
         txt["name"] = store.deviceName
         txt["platform"] = "ios"
         txt["p"] = store.policy.rawValue
-        if let fk = store.fleetKey {
+        if let tsIP = Self.enumerateLocalIPv4().first(where: { FerryValidation.isTailscaleIP($0) }) {
+            txt["ts"] = tsIP
+        }
+        if let fk = store.fleetKey, store.fleetVisible {
             txt["fleet"] = fk.fleetIDPrefix
+            txt["fn"] = store.effectiveFleetName
+            if store.canApproveJoins {
+                txt["ap"] = "1"
+            }
         }
         if inviting {
             txt["inv"] = "1"
@@ -180,7 +197,7 @@ public final class FerryServer: ObservableObject {
         return NWListener.Service(name: instance, type: FerryConstants.bonjourType, txtRecord: txt)
     }
 
-    public static func enumerateLocalIPv4() -> [String] {
+    public nonisolated static func enumerateLocalIPv4() -> [String] {
         var addrs: [String] = []
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
@@ -216,6 +233,7 @@ private final class ServerEngine {
     private weak var store: FerryStore?
     private var certFP: String = ""
     private var onPendingChanged: (([PendingIncomingOffer]) -> Void)?
+    private var onPendingJoinsChanged: (([PendingJoinRequest]) -> Void)?
     private var onIncomingProgress: ((IncomingProgress?) -> Void)?
     private var onArrival: ((ReceivedRecord) -> Void)?
 
@@ -271,14 +289,34 @@ private final class ServerEngine {
         var sessions: [String: JoinSession] = [:]
     }
 
+    private enum PendingJoinState {
+        case pending
+        case approved(serverPub: String, salt: String, nonce: String, ciphertext: String)
+        case rejected
+    }
+
+    private struct PendingJoinEntry {
+        let statusToken: String
+        let deviceID: String
+        let name: String
+        let platform: String
+        let clientPub: Data
+        let safetyCode: String
+        let createdAt: Date
+        let expiresAt: Date
+        var state: PendingJoinState
+    }
+
     private var transfers: [String: ActiveTransfer] = [:]
     private var pendingOffers: [String: PendingOfferEntry] = [:]
+    private var pendingJoins: [String: PendingJoinEntry] = [:]
     private var invite: ActiveInvite?
 
     func configure(
         store: FerryStore,
         certFP: String,
         onPendingChanged: @escaping ([PendingIncomingOffer]) -> Void,
+        onPendingJoinsChanged: @escaping ([PendingJoinRequest]) -> Void,
         onIncomingProgress: @escaping (IncomingProgress?) -> Void,
         onArrival: @escaping (ReceivedRecord) -> Void
     ) {
@@ -286,6 +324,7 @@ private final class ServerEngine {
         self.store = store
         self.certFP = certFP
         self.onPendingChanged = onPendingChanged
+        self.onPendingJoinsChanged = onPendingJoinsChanged
         self.onIncomingProgress = onIncomingProgress
         self.onArrival = onArrival
         lock.unlock()
@@ -324,6 +363,104 @@ private final class ServerEngine {
         DispatchQueue.main.async {
             cb?(active)
         }
+    }
+
+    private func notifyPendingJoinsChangedLocked() {
+        let now = Date()
+        let active: [PendingJoinRequest] = pendingJoins.compactMap { rid, entry in
+            guard case .pending = entry.state, entry.expiresAt > now else { return nil }
+            return PendingJoinRequest(
+                id: rid,
+                deviceID: entry.deviceID,
+                name: entry.name,
+                platform: entry.platform,
+                safetyCode: entry.safetyCode,
+                createdAt: entry.createdAt
+            )
+        }.sorted { $0.createdAt < $1.createdAt }
+        let cb = onPendingJoinsChanged
+        DispatchQueue.main.async {
+            cb?(active)
+        }
+    }
+
+    func resolvePendingJoin(requestID: String, approve: Bool) {
+        guard let store else { return }
+        lock.lock()
+        guard var entry = pendingJoins[requestID], case .pending = entry.state else {
+            lock.unlock()
+            return
+        }
+        if !approve {
+            entry.state = .rejected
+            pendingJoins[requestID] = entry
+            notifyPendingJoinsChangedLocked()
+            lock.unlock()
+            return
+        }
+        let clientPubData = entry.clientPub
+        let fp = certFP
+        lock.unlock()
+
+        let st = store.state
+        guard let fkHex = st.fleetKeyHex,
+              let _ = try? FleetKey.fromHex(fkHex),
+              let clientPub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: clientPubData),
+              let salt = try? FerryCrypto.randomBytes(16) else {
+            lock.lock()
+            pendingJoins[requestID]?.state = .rejected
+            notifyPendingJoinsChangedLocked()
+            lock.unlock()
+            return
+        }
+        let serverPriv = Curve25519.KeyAgreement.PrivateKey()
+        guard let shared = try? serverPriv.sharedSecretFromKeyAgreement(with: clientPub) else { return }
+        let sharedData = shared.withUnsafeBytes { Data($0) }
+        let aeadKey = FerryCrypto.deriveFleetApproveKey(sharedSecret: sharedData, salt: salt, serverCertFP: fp, requestID: requestID)
+        let bundle = FleetBundle(
+            fleetKeyHex: fkHex,
+            fleetName: store.effectiveFleetName,
+            fleetVisible: store.fleetVisible,
+            knownPeers: collectKnownPeers(store: store)
+        )
+        guard let plaintext = try? JSONEncoder().encode(bundle),
+              let (nonceHex, ctHex) = try? FerryCrypto.encryptFleetBundle(aeadKey: aeadKey, plaintext: plaintext, serverCertFP: fp, requestID: requestID) else {
+            return
+        }
+
+        lock.lock()
+        if var latest = pendingJoins[requestID], case .pending = latest.state {
+            latest.state = .approved(
+                serverPub: serverPriv.publicKey.rawRepresentation.hexString,
+                salt: salt.hexString,
+                nonce: nonceHex,
+                ciphertext: ctHex
+            )
+            pendingJoins[requestID] = latest
+            notifyPendingJoinsChangedLocked()
+        }
+        lock.unlock()
+    }
+
+    private func collectKnownPeers(store: FerryStore) -> [FleetPeerInfo] {
+        let st = store.state
+        var list: [FleetPeerInfo] = [
+            FleetPeerInfo(
+                deviceID: st.deviceID,
+                name: st.deviceName,
+                platform: "ios",
+                endpoints: FerryServer.enumerateLocalIPv4().map { "\($0):\(st.port)" }
+            )
+        ]
+        for cached in st.cachedPeers.values where cached.deviceID != st.deviceID {
+            list.append(FleetPeerInfo(
+                deviceID: cached.deviceID,
+                name: cached.name,
+                platform: cached.platform,
+                endpoints: cached.endpoints
+            ))
+        }
+        return list
     }
 
     func openInvite(ttl: TimeInterval) -> String {
@@ -469,9 +606,36 @@ private final class ServerEngine {
             }
             return handleJoinFinish(req)
         }
+        if method == "POST" && path == "/v2/fleet/join-request" {
+            guard let req = try? JSONDecoder().decode(FleetJoinRequestPayload.self, from: body) else {
+                return .error(400, "Invalid JSON")
+            }
+            return handleFleetJoinRequest(req)
+        }
+        if path.hasPrefix("/v2/fleet/join-request/") {
+            let rest = path.dropFirst("/v2/fleet/join-request/".count).split(separator: "/").map(String.init)
+            if method == "GET" && rest.count == 2 && rest[1] == "status" {
+                return handleFleetJoinStatus(requestID: rest[0], headers: headers)
+            }
+            if method == "DELETE" && rest.count == 1 {
+                return handleFleetJoinCancel(requestID: rest[0], headers: headers)
+            }
+        }
 
         let auth = checkAuth(method: method, path: path, headers: headers)
         if case .rejected(let resp) = auth { return resp }
+
+        if method == "GET" && path == "/v2/fleet/peers" {
+            guard case .fleet = auth, let store else {
+                return .error(403, "Fleet authentication required")
+            }
+            let resp = FleetPeersResponse(
+                fleetName: store.effectiveFleetName,
+                fleetVisible: store.fleetVisible,
+                peers: collectKnownPeers(store: store)
+            )
+            return .json(200, resp)
+        }
 
         if method == "POST" && path == "/v2/offers" {
             guard let offer = try? JSONDecoder().decode(OfferRequest.self, from: body) else {
@@ -607,13 +771,18 @@ private final class ServerEngine {
             proof = nil
         }
 
+        let visible = fk != nil && store.fleetVisible
         let info = InfoResponse(
             version: FerryConstants.protocolVersion,
             deviceID: st.deviceID,
             name: st.deviceName,
             platform: "ios",
             certFP: fp,
-            fleetID: fk?.fleetID,
+            fleetID: (visible || proof != nil) ? fk?.fleetID : nil,
+            fleetName: visible ? store.effectiveFleetName : nil,
+            fleetVisible: visible,
+            canApproveJoins: visible && store.canApproveJoins,
+            ips: FerryServer.enumerateLocalIPv4(),
             folders: ["Inbox"],
             temporary: true,
             policy: st.policy,
@@ -621,6 +790,95 @@ private final class ServerEngine {
             serverProof: proof
         )
         return .json(200, info)
+    }
+
+    private func handleFleetJoinRequest(_ req: FleetJoinRequestPayload) -> HTTPResponse {
+        guard let store else { return .error(500, "Store unavailable") }
+        let st = store.state
+        guard let fkHex = st.fleetKeyHex, let fk = try? FleetKey.fromHex(fkHex) else {
+            return .error(403, "This iPhone is not in a Fleet yet")
+        }
+        guard store.fleetVisible && store.canApproveJoins else {
+            return .error(403, "This iPhone does not accept Fleet join requests")
+        }
+        if st.blockedDevices.contains(req.deviceID) {
+            return .error(403, "This device is blocked")
+        }
+        guard let pubData = Data(hex: req.clientEphemeralPub), pubData.count == 32 else {
+            return .error(400, "Invalid client ephemeral key")
+        }
+        let reqID = (req.requestID.count >= 8 && req.requestID.count <= 64) ? req.requestID : FerryCrypto.randomHex(16)
+        let statusToken = FerryCrypto.randomHex(16)
+        let code = FerryCrypto.joinSafetyCode(clientPubHex: req.clientEphemeralPub, fleetID: fk.fleetID)
+        let now = Date()
+
+        lock.lock()
+        pendingJoins[reqID] = PendingJoinEntry(
+            statusToken: statusToken,
+            deviceID: req.deviceID,
+            name: req.name,
+            platform: req.platform,
+            clientPub: pubData,
+            safetyCode: code,
+            createdAt: now,
+            expiresAt: now.addingTimeInterval(120),
+            state: .pending
+        )
+        notifyPendingJoinsChangedLocked()
+        lock.unlock()
+
+        return .json(200, FleetJoinRequestResponse(
+            status: "pending",
+            requestID: reqID,
+            statusToken: statusToken,
+            safetyCode: code,
+            pollAfterMs: 500
+        ))
+    }
+
+    private func handleFleetJoinStatus(requestID: String, headers: [String: String]) -> HTTPResponse {
+        let token = headers["x-ferry-upload-token"] ?? ""
+        let devID = headers["x-ferry-device-id"] ?? ""
+        lock.lock()
+        defer { lock.unlock() }
+        guard var entry = pendingJoins[requestID] else {
+            return .error(404, "Join request not found")
+        }
+        let authorized = (!token.isEmpty && FerryCrypto.constantTimeEqualHex(entry.statusToken, token))
+            || (!entry.deviceID.isEmpty && entry.deviceID == devID)
+        guard authorized else { return .error(403, "Not authorized") }
+        if case .pending = entry.state, entry.expiresAt <= Date() {
+            entry.state = .rejected
+            pendingJoins[requestID] = entry
+            notifyPendingJoinsChangedLocked()
+        }
+        let resp: FleetJoinStatusResponse
+        switch entry.state {
+        case .pending:
+            resp = FleetJoinStatusResponse(status: "pending")
+        case .approved(let sPub, let salt, let nonce, let ct):
+            resp = FleetJoinStatusResponse(status: "approved", serverEphemeralPub: sPub, salt: salt, nonce: nonce, ciphertext: ct)
+            pendingJoins.removeValue(forKey: requestID)
+        case .rejected:
+            resp = FleetJoinStatusResponse(status: "rejected")
+            pendingJoins.removeValue(forKey: requestID)
+        }
+        return .json(200, resp)
+    }
+
+    private func handleFleetJoinCancel(requestID: String, headers: [String: String]) -> HTTPResponse {
+        let token = headers["x-ferry-upload-token"] ?? ""
+        let devID = headers["x-ferry-device-id"] ?? ""
+        lock.lock()
+        defer { lock.unlock() }
+        if let entry = pendingJoins[requestID] {
+            let authorized = (!token.isEmpty && FerryCrypto.constantTimeEqualHex(entry.statusToken, token))
+                || (!entry.deviceID.isEmpty && entry.deviceID == devID)
+            guard authorized else { return .error(403, "Not authorized") }
+            pendingJoins.removeValue(forKey: requestID)
+            notifyPendingJoinsChangedLocked()
+        }
+        return .json(200, ["status": "cancelled"])
     }
 
     private func summarizeOffer(_ offer: OfferRequest) -> (summary: String, totalBytes: UInt64) {

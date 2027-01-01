@@ -111,12 +111,37 @@ struct ActiveTransferProgress: Codable, Identifiable, Equatable {
     }
 }
 
+struct PendingJoinSummary: Codable, Identifiable, Equatable {
+    let requestID: String
+    let deviceID: String
+    let name: String
+    let platform: String
+    let safetyCode: String
+    let createdAt: UInt64
+    let expiresAt: UInt64
+
+    var id: String { requestID }
+
+    enum CodingKeys: String, CodingKey {
+        case requestID = "request_id"
+        case deviceID = "device_id"
+        case name
+        case platform
+        case safetyCode = "safety_code"
+        case createdAt = "created_at"
+        case expiresAt = "expires_at"
+    }
+}
+
 struct DaemonStateSnapshot: Codable, Equatable {
     let deviceID: String
     let name: String
     let port: UInt16
     let policy: DaemonPolicy
     let fleetID: String?
+    let fleetName: String?
+    let fleetVisible: Bool
+    let canApproveJoins: Bool
     let fleetToken: String?
     let activeInvitePin: String?
     let inviteExpiresAt: UInt64?
@@ -124,6 +149,7 @@ struct DaemonStateSnapshot: Codable, Equatable {
     let folders: [String]
     let inboxPath: String
     let pendingOffers: [PendingOfferSummary]
+    let pendingJoinRequests: [PendingJoinSummary]
     let activeTransfers: [ActiveTransferProgress]
     let recentReceived: [RecentReceived]
 
@@ -133,6 +159,9 @@ struct DaemonStateSnapshot: Codable, Equatable {
         case port
         case policy
         case fleetID = "fleet_id"
+        case fleetName = "fleet_name"
+        case fleetVisible = "fleet_visible"
+        case canApproveJoins = "can_approve_joins"
         case fleetToken = "fleet_token"
         case activeInvitePin = "active_invite_pin"
         case inviteExpiresAt = "invite_expires_at"
@@ -140,6 +169,7 @@ struct DaemonStateSnapshot: Codable, Equatable {
         case folders
         case inboxPath = "inbox_path"
         case pendingOffers = "pending_offers"
+        case pendingJoinRequests = "pending_join_requests"
         case activeTransfers = "active_transfers"
         case recentReceived = "recent_received"
     }
@@ -151,6 +181,9 @@ struct DaemonStateSnapshot: Codable, Equatable {
         port = try c.decode(UInt16.self, forKey: .port)
         policy = try c.decode(DaemonPolicy.self, forKey: .policy)
         fleetID = try c.decodeIfPresent(String.self, forKey: .fleetID)
+        fleetName = try c.decodeIfPresent(String.self, forKey: .fleetName)
+        fleetVisible = try c.decodeIfPresent(Bool.self, forKey: .fleetVisible) ?? true
+        canApproveJoins = try c.decodeIfPresent(Bool.self, forKey: .canApproveJoins) ?? true
         fleetToken = try c.decodeIfPresent(String.self, forKey: .fleetToken)
         activeInvitePin = try c.decodeIfPresent(String.self, forKey: .activeInvitePin)
         inviteExpiresAt = try c.decodeIfPresent(UInt64.self, forKey: .inviteExpiresAt)
@@ -158,6 +191,7 @@ struct DaemonStateSnapshot: Codable, Equatable {
         folders = try c.decode([String].self, forKey: .folders)
         inboxPath = try c.decode(String.self, forKey: .inboxPath)
         pendingOffers = try c.decode([PendingOfferSummary].self, forKey: .pendingOffers)
+        pendingJoinRequests = try c.decodeIfPresent([PendingJoinSummary].self, forKey: .pendingJoinRequests) ?? []
         activeTransfers = try c.decodeIfPresent([ActiveTransferProgress].self, forKey: .activeTransfers) ?? []
         recentReceived = try c.decode([RecentReceived].self, forKey: .recentReceived)
     }
@@ -219,6 +253,32 @@ final class ControlClient: Sendable {
             "transfer_id": transferID,
             "decision": decision.rawValue,
         ])
+        try checkError(data)
+    }
+
+    func respondJoinRequest(requestID: String, approve: Bool) throws {
+        let data = try sendJSON([
+            "cmd": "respond_join_request",
+            "request_id": requestID,
+            "approve": approve,
+        ])
+        try checkError(data)
+    }
+
+    func updateFleetConfig(
+        fleetName: String? = nil,
+        fleetVisible: Bool? = nil,
+        canApproveJoins: Bool? = nil,
+        createIfMissing: Bool = false
+    ) throws {
+        var body: [String: Any] = [
+            "cmd": "update_fleet_config",
+            "create_if_missing": createIfMissing,
+        ]
+        if let fleetName { body["fleet_name"] = fleetName }
+        if let fleetVisible { body["fleet_visible"] = fleetVisible }
+        if let canApproveJoins { body["can_approve_joins"] = canApproveJoins }
+        let data = try sendJSON(body)
         try checkError(data)
     }
 

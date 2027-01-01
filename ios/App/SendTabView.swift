@@ -51,6 +51,8 @@ struct SendTabView: View {
     @State private var showFileImporter = false
     @State private var showTextSheet = false
     @State private var showAddHost = false
+    @State private var showCreateFleet = false
+    @State private var joiningFleet: DiscoveredFleet?
     @State private var textDraft = ""
     @State private var saveTextAsFile = false
 
@@ -200,6 +202,25 @@ struct SendTabView: View {
                 }
                 .presentationDetents([.medium])
             }
+            .sheet(isPresented: $showCreateFleet) {
+                CreateFleetSheet(defaultName: "\(store.deviceName)'s Fleet") { name, visible in
+                    store.createFleet(name: name, visible: visible)
+                    server.refreshBonjour()
+                    discovery.refresh()
+                    showSuccess("Created Fleet \"\(name)\"")
+                }
+                .presentationDetents([.medium])
+            }
+            .sheet(item: $joiningFleet) { fleet in
+                FleetJoinWaitingSheet(fleet: fleet, store: store) { msg in
+                    server.refreshBonjour()
+                    discovery.refresh()
+                    showSuccess(msg)
+                } onError: { err in
+                    showError(err)
+                }
+                .presentationDetents([.medium])
+            }
         }
     }
 
@@ -208,11 +229,20 @@ struct SendTabView: View {
     @ViewBuilder
     private var devicesSection: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if store.fleetKey == nil && !discovery.nearbyFleets.isEmpty {
+                sectionLabel("Nearby Fleets", trailing: "Long-term auto-accept")
+                VStack(spacing: 8) {
+                    ForEach(discovery.nearbyFleets) { fleet in
+                        nearbyFleetCard(fleet)
+                    }
+                }
+            }
+
             if discovery.peers.isEmpty {
                 emptyDiscoveryCard
             } else {
                 if !myDevices.isEmpty {
-                    sectionLabel("My Devices", trailing: "\(myDevices.filter(\.online).count) online")
+                    sectionLabel(store.effectiveFleetName, trailing: "\(myDevices.filter(\.online).count) online")
                     VStack(spacing: 8) {
                         ForEach(myDevices) { peer in
                             deviceCard(peer)
@@ -222,8 +252,8 @@ struct SendTabView: View {
 
                 if !nearbyPeers.isEmpty {
                     sectionLabel(
-                        myDevices.isEmpty ? "Nearby Devices" : "Nearby",
-                        trailing: myDevices.isEmpty ? "Tap to pair or send" : nil
+                        "Nearby Devices",
+                        trailing: "One-off AirDrop transfers"
                     )
                     .padding(.top, myDevices.isEmpty ? 0 : 4)
                     VStack(spacing: 8) {
@@ -234,6 +264,41 @@ struct SendTabView: View {
                 }
             }
         }
+    }
+
+    private func nearbyFleetCard(_ fleet: DiscoveredFleet) -> some View {
+        let count = fleet.peers.filter(\.online).count
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(fleet.fleetName)
+                    .font(.body.weight(.bold))
+                    .foregroundStyle(FerryTheme.ink)
+                Text("\(count) \(count == 1 ? "device" : "devices") online · \(fleet.viaSummary)")
+                    .font(.caption)
+                    .foregroundStyle(FerryTheme.sub)
+            }
+            Spacer(minLength: 8)
+            Button {
+                FerryHaptics.tap()
+                joiningFleet = fleet
+            } label: {
+                Text(fleet.approvers.isEmpty ? "No Approver" : "Request to Join")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(FerryTheme.lime, in: Capsule())
+            }
+            .buttonStyle(FerryPressButtonStyle())
+            .disabled(fleet.approvers.isEmpty)
+            .opacity(fleet.approvers.isEmpty ? 0.5 : 1)
+        }
+        .padding(14)
+        .background(FerryTheme.surfaceSelected, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(FerryTheme.lime.opacity(0.45), lineWidth: 1)
+        )
     }
 
     private func sectionLabel(_ title: String, trailing: String? = nil) -> some View {
@@ -300,6 +365,18 @@ struct SendTabView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
                         .background(FerryTheme.lime, in: Capsule())
+                }
+                .buttonStyle(FerryPressButtonStyle())
+            }
+
+            if store.fleetKey == nil {
+                Button {
+                    FerryHaptics.tap()
+                    showCreateFleet = true
+                } label: {
+                    Text("First device? Create a Fleet")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(FerryTheme.lime)
                 }
                 .buttonStyle(FerryPressButtonStyle())
             }

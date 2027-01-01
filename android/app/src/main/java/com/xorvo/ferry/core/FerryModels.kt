@@ -169,6 +169,10 @@ data class InfoResponse(
     val platform: String,
     @SerialName("cert_fp") val certFp: String,
     @SerialName("fleet_id") val fleetId: String? = null,
+    @SerialName("fleet_name") val fleetName: String? = null,
+    @SerialName("fleet_visible") val fleetVisible: Boolean = false,
+    @SerialName("can_approve_joins") val canApproveJoins: Boolean = false,
+    val ips: List<String> = emptyList(),
     val folders: List<String> = listOf("Inbox"),
     val temporary: Boolean = true,
     val policy: FerryPolicy = FerryPolicy.ASK,
@@ -280,6 +284,77 @@ data class ErrorResponse(
     val error: String
 )
 
+@Serializable
+data class FleetPeerInfo(
+    @SerialName("device_id") val deviceId: String,
+    val name: String,
+    val platform: String,
+    val endpoints: List<String> = emptyList()
+)
+
+@Serializable
+data class FleetBundle(
+    @SerialName("fleet_key_hex") val fleetKeyHex: String,
+    @SerialName("fleet_name") val fleetName: String,
+    @SerialName("fleet_visible") val fleetVisible: Boolean = true,
+    @SerialName("known_peers") val knownPeers: List<FleetPeerInfo> = emptyList()
+)
+
+@Serializable
+data class FleetPeersResponse(
+    @SerialName("fleet_name") val fleetName: String,
+    @SerialName("fleet_visible") val fleetVisible: Boolean = true,
+    val peers: List<FleetPeerInfo> = emptyList()
+)
+
+@Serializable
+data class FleetJoinRequest(
+    @SerialName("request_id") val requestId: String,
+    @SerialName("device_id") val deviceId: String,
+    val name: String,
+    val platform: String,
+    @SerialName("client_ephemeral_pub") val clientEphemeralPub: String
+)
+
+@Serializable
+data class FleetJoinRequestResponse(
+    val status: String,
+    @SerialName("request_id") val requestId: String,
+    @SerialName("status_token") val statusToken: String,
+    @SerialName("safety_code") val safetyCode: String,
+    @SerialName("poll_after_ms") val pollAfterMs: Long = 500L
+)
+
+@Serializable
+data class FleetJoinStatusResponse(
+    val status: String,
+    @SerialName("server_ephemeral_pub") val serverEphemeralPub: String? = null,
+    val salt: String? = null,
+    val nonce: String? = null,
+    val ciphertext: String? = null
+)
+
+data class PendingJoinRequestUi(
+    val requestId: String,
+    val deviceId: String,
+    val name: String,
+    val platform: String,
+    val safetyCode: String,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+data class DiscoveredFleet(
+    val fleetId: String,
+    val fleetName: String,
+    val peers: List<FerryPeer>
+) {
+    val approvers: List<FerryPeer>
+        get() = peers.filter { it.online && it.canApproveJoins }
+
+    val viaSummary: String
+        get() = peers.filter { it.online }.map { it.via.label }.distinct().joinToString(" & ")
+}
+
 enum class ReachVia(val priority: Int, val label: String) {
     LAN(0, "LAN"),
     TAILSCALE(1, "Tailscale"),
@@ -301,6 +376,11 @@ data class FerryPeer(
     val port: Int,
     val via: ReachVia,
     val fleetVerified: Boolean,
+    val fleetId: String? = null,
+    val fleetName: String? = null,
+    val fleetVisible: Boolean = false,
+    val canApproveJoins: Boolean = false,
+    val ips: List<String> = emptyList(),
     val policy: FerryPolicy,
     val inviting: Boolean,
     val online: Boolean,

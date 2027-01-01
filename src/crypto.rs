@@ -309,6 +309,73 @@ pub fn mac_join(mac_key: &[u8; 32], label: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
+pub fn join_safety_code(client_pub_hex: &str, fleet_id: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(format!("ferry-v2-join-code|{client_pub_hex}|{fleet_id}").as_bytes());
+    let d = h.finalize();
+    let n = u32::from_be_bytes([d[0], d[1], d[2], d[3]]) % 10_000;
+    format!("{n:04}")
+}
+
+pub fn derive_fleet_approve_key(
+    shared_secret: &[u8; 32],
+    salt: &[u8],
+    server_cert_fp: &str,
+    request_id: &str,
+) -> Result<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(Some(salt), shared_secret);
+    let mut okm = [0u8; 32];
+    let info = format!("ferry-v2-fleet-approve|{server_cert_fp}|{request_id}");
+    hk.expand(info.as_bytes(), &mut okm)
+        .map_err(|_| anyhow!("HKDF expansion failed"))?;
+    Ok(okm)
+}
+
+pub fn encrypt_fleet_bundle(
+    aead_key: &[u8; 32],
+    plaintext: &[u8],
+    server_cert_fp: &str,
+    request_id: &str,
+) -> Result<(String, String)> {
+    let cipher = Aes256Gcm::new_from_slice(aead_key).map_err(|_| anyhow!("Invalid AEAD key"))?;
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let aad = format!("ferry-v2-fleet-bundle|{server_cert_fp}|{request_id}");
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| anyhow!("Encryption failed"))?;
+    Ok((hex::encode(nonce_bytes), hex::encode(ct)))
+}
+
+pub fn decrypt_fleet_bundle(
+    aead_key: &[u8; 32],
+    nonce_hex: &str,
+    ciphertext_hex: &str,
+    server_cert_fp: &str,
+    request_id: &str,
+) -> Result<Vec<u8>> {
+    let nonce_bytes = hex::decode(nonce_hex).context("Invalid nonce hex")?;
+    ensure!(nonce_bytes.len() == 12, "Invalid nonce length");
+    let ct = hex::decode(ciphertext_hex).context("Invalid ciphertext hex")?;
+    let cipher = Aes256Gcm::new_from_slice(aead_key).map_err(|_| anyhow!("Invalid AEAD key"))?;
+    let aad = format!("ferry-v2-fleet-bundle|{server_cert_fp}|{request_id}");
+    cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &ct,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| anyhow!("Could not decrypt fleet bundle"))
+}
+
 pub fn encrypt_fleet_key(
     aead_key: &[u8; 32],
     fleet_key: &FleetKey,

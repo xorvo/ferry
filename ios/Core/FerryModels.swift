@@ -171,6 +171,10 @@ public struct InfoResponse: Codable {
     public let platform: String
     public let certFP: String
     public let fleetID: String?
+    public let fleetName: String?
+    public let fleetVisible: Bool?
+    public let canApproveJoins: Bool?
+    public let ips: [String]?
     public let folders: [String]
     public let temporary: Bool
     public let policy: FerryPolicy
@@ -184,11 +188,164 @@ public struct InfoResponse: Codable {
         case platform
         case certFP = "cert_fp"
         case fleetID = "fleet_id"
+        case fleetName = "fleet_name"
+        case fleetVisible = "fleet_visible"
+        case canApproveJoins = "can_approve_joins"
+        case ips
         case folders
         case temporary
         case policy
         case inviting
         case serverProof = "server_proof"
+    }
+}
+
+public struct FleetPeerInfo: Codable, Equatable {
+    public let deviceID: String
+    public let name: String
+    public let platform: String
+    public let endpoints: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case deviceID = "device_id"
+        case name
+        case platform
+        case endpoints
+    }
+
+    public init(deviceID: String, name: String, platform: String, endpoints: [String]) {
+        self.deviceID = deviceID
+        self.name = name
+        self.platform = platform
+        self.endpoints = endpoints
+    }
+}
+
+public struct FleetBundle: Codable {
+    public let fleetKeyHex: String
+    public let fleetName: String
+    public let fleetVisible: Bool
+    public let knownPeers: [FleetPeerInfo]
+
+    enum CodingKeys: String, CodingKey {
+        case fleetKeyHex = "fleet_key_hex"
+        case fleetName = "fleet_name"
+        case fleetVisible = "fleet_visible"
+        case knownPeers = "known_peers"
+    }
+
+    public init(fleetKeyHex: String, fleetName: String, fleetVisible: Bool = true, knownPeers: [FleetPeerInfo] = []) {
+        self.fleetKeyHex = fleetKeyHex
+        self.fleetName = fleetName
+        self.fleetVisible = fleetVisible
+        self.knownPeers = knownPeers
+    }
+}
+
+public struct FleetPeersResponse: Codable {
+    public let fleetName: String
+    public let fleetVisible: Bool
+    public let peers: [FleetPeerInfo]
+
+    enum CodingKeys: String, CodingKey {
+        case fleetName = "fleet_name"
+        case fleetVisible = "fleet_visible"
+        case peers
+    }
+}
+
+public struct FleetJoinRequestPayload: Codable {
+    public let requestID: String
+    public let deviceID: String
+    public let name: String
+    public let platform: String
+    public let clientEphemeralPub: String
+
+    enum CodingKeys: String, CodingKey {
+        case requestID = "request_id"
+        case deviceID = "device_id"
+        case name
+        case platform
+        case clientEphemeralPub = "client_ephemeral_pub"
+    }
+}
+
+public struct FleetJoinRequestResponse: Codable {
+    public let status: String
+    public let requestID: String
+    public let statusToken: String
+    public let safetyCode: String
+    public let pollAfterMs: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case requestID = "request_id"
+        case statusToken = "status_token"
+        case safetyCode = "safety_code"
+        case pollAfterMs = "poll_after_ms"
+    }
+}
+
+public struct FleetJoinStatusResponse: Codable {
+    public let status: String
+    public let serverEphemeralPub: String?
+    public let salt: String?
+    public let nonce: String?
+    public let ciphertext: String?
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case serverEphemeralPub = "server_ephemeral_pub"
+        case salt
+        case nonce
+        case ciphertext
+    }
+
+    public init(
+        status: String,
+        serverEphemeralPub: String? = nil,
+        salt: String? = nil,
+        nonce: String? = nil,
+        ciphertext: String? = nil
+    ) {
+        self.status = status
+        self.serverEphemeralPub = serverEphemeralPub
+        self.salt = salt
+        self.nonce = nonce
+        self.ciphertext = ciphertext
+    }
+}
+
+public struct PendingJoinRequest: Identifiable, Equatable {
+    public let id: String
+    public let deviceID: String
+    public let name: String
+    public let platform: String
+    public let safetyCode: String
+    public let createdAt: Date
+
+    public init(id: String, deviceID: String, name: String, platform: String, safetyCode: String, createdAt: Date = Date()) {
+        self.id = id
+        self.deviceID = deviceID
+        self.name = name
+        self.platform = platform
+        self.safetyCode = safetyCode
+        self.createdAt = createdAt
+    }
+}
+
+public struct DiscoveredFleet: Identifiable, Equatable {
+    public let fleetID: String
+    public let fleetName: String
+    public let peers: [FerryPeer]
+
+    public var id: String { fleetID }
+    public var approvers: [FerryPeer] { peers.filter { $0.online && $0.canApproveJoins } }
+    public var viaSummary: String {
+        let labels = peers.filter(\.online).map(\.via.label)
+        var seen: [String] = []
+        for l in labels where !seen.contains(l) { seen.append(l) }
+        return seen.joined(separator: " & ")
     }
 }
 
@@ -435,11 +592,54 @@ public struct FerryPeer: Identifiable, Equatable {
     public let port: UInt16
     public let via: ReachVia
     public let fleetVerified: Bool
+    public let fleetID: String?
+    public let fleetName: String?
+    public let fleetVisible: Bool
+    public let canApproveJoins: Bool
+    public let ips: [String]
     public let policy: FerryPolicy
     public let inviting: Bool
     public let online: Bool
     public let folders: [String]
     public let temporary: Bool
+
+    public init(
+        deviceID: String,
+        name: String,
+        platform: String,
+        host: String,
+        port: UInt16,
+        via: ReachVia,
+        fleetVerified: Bool,
+        fleetID: String? = nil,
+        fleetName: String? = nil,
+        fleetVisible: Bool = false,
+        canApproveJoins: Bool = false,
+        ips: [String] = [],
+        policy: FerryPolicy,
+        inviting: Bool,
+        online: Bool,
+        folders: [String],
+        temporary: Bool
+    ) {
+        self.deviceID = deviceID
+        self.name = name
+        self.platform = platform
+        self.host = host
+        self.port = port
+        self.via = via
+        self.fleetVerified = fleetVerified
+        self.fleetID = fleetID
+        self.fleetName = fleetName
+        self.fleetVisible = fleetVisible
+        self.canApproveJoins = canApproveJoins
+        self.ips = ips
+        self.policy = policy
+        self.inviting = inviting
+        self.online = online
+        self.folders = folders
+        self.temporary = temporary
+    }
 
     public var id: String { deviceID }
 

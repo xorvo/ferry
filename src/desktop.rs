@@ -179,6 +179,69 @@ pub fn prompt_incoming_offer(sender_name: &str, summary: &str) -> Option<OfferDe
     }
 }
 
+/// Interactive fallback prompt when a new device requests to join this Fleet and
+/// no Menu Bar / tray GUI is actively polling the daemon.
+pub fn prompt_fleet_join_request(
+    requester_name: &str,
+    platform: &str,
+    fleet_name: &str,
+    safety_code: &str,
+) -> Option<bool> {
+    if !has_gui_session() {
+        return None;
+    }
+    let prompt = format!(
+        "{requester_name} ({platform}) wants to join \"{fleet_name}\"\nVerification code: {safety_code}"
+    );
+    if cfg!(target_os = "macos") {
+        let script = format!(
+            concat!(
+                "set r to display dialog {} with title \"Ferry Fleet\" ",
+                "buttons {{\"Decline\", \"Approve\"}} ",
+                "default button \"Approve\" cancel button \"Decline\" giving up after 110\n",
+                "if gave up of r then return \"timeout\"\n",
+                "return button returned of r"
+            ),
+            applescript_quote(&prompt)
+        );
+        let out = Command::new("osascript")
+            .args(["-e", &script])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return Some(false);
+        }
+        return match String::from_utf8_lossy(&out.stdout).trim() {
+            "Approve" => Some(true),
+            "Decline" => Some(false),
+            _ => None,
+        };
+    }
+
+    let out = Command::new("notify-send")
+        .args([
+            "--app-name=Ferry",
+            "--wait",
+            "--expire-time=110000",
+            "--action=approve=Approve",
+            "--action=decline=Decline",
+            &format!("Ferry Fleet · {requester_name}"),
+            &prompt,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "approve" => Some(true),
+        "decline" => Some(false),
+        _ => None,
+    }
+}
+
 pub fn clipboard_status() -> &'static str {
     if !has_gui_session() {
         return "headless (no GUI session)";

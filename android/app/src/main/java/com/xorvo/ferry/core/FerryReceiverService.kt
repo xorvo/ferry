@@ -211,6 +211,27 @@ class FerryReceiverService : Service() {
             nm.notify(offer.id.hashCode(), note)
         }
 
+        fun postPendingJoinNotification(context: Context, req: PendingJoinRequestUi, fleetName: String) {
+            ensureChannels(context)
+            val intent = Intent(context, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
+            val pi = PendingIntent.getActivity(
+                context,
+                req.requestId.hashCode(),
+                intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val note = NotificationCompat.Builder(context, CHANNEL_ARRIVALS)
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle("Ferry Fleet · ${req.name}")
+                .setContentText("Wants to join \"$fleetName\" (code ${req.safetyCode}) — tap to approve")
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(req.requestId.hashCode(), note)
+        }
+
         fun buildOpenIntent(context: Context, rec: ReceivedRecord): Intent? {
             if (rec.kind == "text") return null
             val uri: Uri = when {

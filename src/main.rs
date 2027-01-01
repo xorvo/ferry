@@ -126,6 +126,11 @@ enum Command {
     Allow { name: String, directory: PathBuf },
     /// Stop accepting a named destination on this receiver.
     Disallow { name: String },
+    /// Manage your Fleet (name, visibility, approver permission, join approvals).
+    Fleet {
+        #[command(subcommand)]
+        action: FleetAction,
+    },
     /// View or set receive policy (ask, fleet-only, open).
     Policy { mode: Option<Policy> },
     /// List incoming transfers waiting for approval (ask mode).
@@ -173,6 +178,36 @@ enum Command {
         #[arg(long)]
         no_mdns: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum FleetAction {
+    /// Show current Fleet name, visibility, and approver permission.
+    Status,
+    /// Initialize a new Fleet on this device with a name.
+    Create {
+        /// Human-friendly Fleet name (e.g. "Horvo's Fleet").
+        name: String,
+        /// Create as a hidden fleet (join via QR/PIN only).
+        #[arg(long)]
+        hidden: bool,
+    },
+    /// Rename your Fleet on this device.
+    Rename { name: String },
+    /// Set whether this Fleet is visible to new devices on LAN/Tailscale.
+    Visibility {
+        /// "visible" or "hidden"
+        mode: String,
+    },
+    /// Set whether this device is allowed to approve Fleet join requests.
+    Approver {
+        /// "on" or "off"
+        mode: String,
+    },
+    /// Approve a pending Fleet join request by request ID (or prefix).
+    Approve { id: String },
+    /// Decline a pending Fleet join request by request ID (or prefix).
+    Decline { id: String },
 }
 
 async fn resolve_target(
@@ -233,6 +268,11 @@ async fn resolve_target(
             ReachVia::Lan
         },
         fleet_verified: verified,
+        fleet_id: info.fleet_id,
+        fleet_name: info.fleet_name,
+        fleet_visible: info.fleet_visible,
+        can_approve_joins: info.can_approve_joins,
+        ips: info.ips,
         policy: info.policy,
         inviting: info.inviting,
         online: true,
@@ -717,6 +757,139 @@ async fn run(command: Option<Command>) -> Result<()> {
             })?;
             println!("Removed folder {name}. Existing files are unchanged.");
         }
+        Command::Fleet { action } => match action {
+            FleetAction::Status => {
+                let cfg = Config::read()?;
+                if let Some(fk) = cfg
+                    .fleet_key
+                    .as_deref()
+                    .and_then(|h| FleetKey::from_hex(h).ok())
+                {
+                    println!(
+                        "Fleet · {} ({})",
+                        cfg.effective_fleet_name(),
+                        &fk.fleet_id()[..12]
+                    );
+                    println!(
+                        "Visibility · {}",
+                        if cfg.fleet_visible {
+                            "visible (new devices can request to join)"
+                        } else {
+                            "hidden (QR/PIN only)"
+                        }
+                    );
+                    println!(
+                        "Can approve joins · {}",
+                        if cfg.can_approve_joins { "yes" } else { "no" }
+                    );
+                } else {
+                    println!(
+                        "Not in a Fleet yet. Run 'ferry fleet create \"My Fleet\"' or 'ferry join'."
+                    );
+                }
+            }
+            FleetAction::Create { name, hidden } => {
+                ferry::model::display_name(&name)?;
+                let fk = FleetKey::generate();
+                Config::edit(|cfg| {
+                    if cfg.fleet_key.is_none() {
+                        cfg.fleet_key = Some(fk.to_hex());
+                    }
+                    cfg.fleet_name = Some(name.trim().to_owned());
+                    cfg.fleet_visible = !hidden;
+                    Ok(())
+                })?;
+                notify_daemon_reload().await;
+                println!(
+                    "Fleet \"{}\" ready ({})",
+                    name.trim(),
+                    if hidden { "hidden" } else { "visible" }
+                );
+            }
+            FleetAction::Rename { name } => {
+                ferry::model::display_name(&name)?;
+                Config::edit(|cfg| {
+                    cfg.fleet_name = Some(name.trim().to_owned());
+                    Ok(())
+                })?;
+                notify_daemon_reload().await;
+                println!("Fleet renamed to \"{}\"", name.trim());
+            }
+            FleetAction::Visibility { mode } => {
+                let visible = match mode.to_lowercase().as_str() {
+                    "visible" | "on" | "true" => true,
+                    "hidden" | "off" | "false" => false,
+                    _ => bail!("Expected 'visible' or 'hidden'"),
+                };
+                Config::edit(|cfg| {
+                    cfg.fleet_visible = visible;
+                    Ok(())
+                })?;
+                notify_daemon_reload().await;
+                println!(
+                    "Fleet visibility set to {}",
+                    if visible { "visible" } else { "hidden" }
+                );
+            }
+            FleetAction::Approver { mode } => {
+                let can = match mode.to_lowercase().as_str() {
+                    "on" | "yes" | "true" => true,
+                    "off" | "no" | "false" => false,
+                    _ => bail!("Expected 'on' or 'off'"),
+                };
+                Config::edit(|cfg| {
+                    cfg.can_approve_joins = can;
+                    Ok(())
+                })?;
+                notify_daemon_reload().await;
+                println!(
+                    "Fleet join approval on this device: {}",
+                    if can { "enabled" } else { "disabled" }
+                );
+            }
+            FleetAction::Approve { ref id } | FleetAction::Decline { ref id } => {
+                let approve = matches!(action, FleetAction::Approve { .. });
+                let full_id =
+                    match server::send_control(ControlRequest::GetState { gui_client: false })
+                        .await?
+                    {
+                        ControlResponse::State(snap) => {
+                            let matches: Vec<_> = snap
+                                .pending_join_requests
+                                .iter()
+                                .filter(|r| r.request_id.starts_with(id.as_str()))
+                                .collect();
+                            if matches.len() == 1 {
+                                matches[0].request_id.clone()
+                            } else if matches.is_empty() {
+                                id.clone()
+                            } else {
+                                bail!("Multiple pending join requests match '{id}'");
+                            }
+                        }
+                        _ => id.clone(),
+                    };
+                match server::send_control(ControlRequest::RespondJoinRequest {
+                    request_id: full_id,
+                    approve,
+                })
+                .await?
+                {
+                    ControlResponse::Ok { .. } => {
+                        println!(
+                            "{}",
+                            if approve {
+                                "Approved device into your Fleet."
+                            } else {
+                                "Declined Fleet join request."
+                            }
+                        );
+                    }
+                    ControlResponse::Error { message } => bail!("{message}"),
+                    _ => bail!("Unexpected daemon response"),
+                }
+            }
+        },
         Command::Policy { mode } => {
             if let Some(p) = mode {
                 Config::edit(|cfg| {
@@ -733,8 +906,8 @@ async fn run(command: Option<Command>) -> Result<()> {
         Command::Pending => {
             match server::send_control(ControlRequest::GetState { gui_client: false }).await? {
                 ControlResponse::State(snap) => {
-                    if snap.pending_offers.is_empty() {
-                        println!("No pending incoming transfers.");
+                    if snap.pending_offers.is_empty() && snap.pending_join_requests.is_empty() {
+                        println!("No pending transfers or Fleet join requests.");
                     } else {
                         for p in snap.pending_offers {
                             println!(
@@ -743,6 +916,16 @@ async fn run(command: Option<Command>) -> Result<()> {
                                 p.sender_name,
                                 p.summary,
                                 p.destination
+                            );
+                        }
+                        for j in snap.pending_join_requests {
+                            println!(
+                                "join:{}  {} ({})  code {}  → ferry fleet approve {}",
+                                &j.request_id[..12.min(j.request_id.len())],
+                                j.name,
+                                j.platform,
+                                j.safety_code,
+                                &j.request_id[..12.min(j.request_id.len())]
                             );
                         }
                     }
@@ -832,8 +1015,20 @@ async fn run(command: Option<Command>) -> Result<()> {
                 .fleet_key
                 .as_deref()
                 .and_then(|h| FleetKey::from_hex(h).ok())
-                .map(|fk| fk.fleet_id()[..12].to_owned())
-                .unwrap_or_else(|| "none (run 'ferry init' or 'ferry join')".into());
+                .map(|fk| {
+                    format!(
+                        "{} ({}) · {} · approver: {}",
+                        cfg.effective_fleet_name(),
+                        &fk.fleet_id()[..12],
+                        if cfg.fleet_visible {
+                            "visible"
+                        } else {
+                            "hidden"
+                        },
+                        if cfg.can_approve_joins { "on" } else { "off" }
+                    )
+                })
+                .unwrap_or_else(|| "none (run 'ferry fleet create' or 'ferry join')".into());
             let daemon_running = expiry::active()?;
             println!("Device · {} ({})", cfg.name, &identity.device_id[..12]);
             println!("Fleet · {fleet_str}");

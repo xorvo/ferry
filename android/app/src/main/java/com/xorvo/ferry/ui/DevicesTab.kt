@@ -86,6 +86,8 @@ fun DevicesTab(
     val fleetKey = remember(state.fleetKeyHex) { app.store.fleetKey }
 
     var showRenameDialog by remember { mutableStateOf(false) }
+    var showCreateFleetSheet by remember { mutableStateOf(false) }
+    var showRenameFleetDialog by remember { mutableStateOf(false) }
     var showTokenDialog by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
     var showInviteSheet by remember { mutableStateOf(false) }
@@ -211,9 +213,9 @@ fun DevicesTab(
                 Text(state.policy.summary, color = FerryColors.Sub, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 4.dp))
             }
 
-            // Section: My Devices (Auto-Accept)
+            // Section: Fleet (Long-Term Auto-Accept)
             item {
-                SectionHeader("My Devices (Auto-Accept)")
+                SectionHeader("Fleet (Auto-Accept)")
                 Spacer(Modifier.height(8.dp))
                 SettingsCard {
                     Row(
@@ -229,22 +231,71 @@ fun DevicesTab(
                             modifier = Modifier.size(24.dp)
                         )
                         Spacer(Modifier.width(12.dp))
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (fleetKey != null) "Paired with My Devices" else "Not Paired Yet",
+                                text = if (fleetKey != null) app.store.effectiveFleetName else "Not in a Fleet Yet",
                                 color = FerryColors.Ink,
                                 fontWeight = FontWeight.SemiBold,
-                                fontSize = 14.5.sp
+                                fontSize = 15.sp
                             )
                             Text(
                                 text = if (fleetKey != null) {
                                     "Fleet ${fleetKey.fleetId.take(12)} · Auto-accept enabled"
                                 } else {
-                                    "Pair once to send & receive without prompts"
+                                    "Join a visible Fleet on Send tab, or create one below"
                                 },
                                 color = FerryColors.Sub,
                                 fontSize = 12.sp,
                                 fontFamily = if (fleetKey != null) FontFamily.Monospace else FontFamily.Default
+                            )
+                        }
+                    }
+                    if (fleetKey == null) {
+                        HorizontalDivider(color = FerryColors.Hairline)
+                        SettingsRow(Icons.Rounded.AddCircleOutline, "Create a New Fleet") {
+                            showCreateFleetSheet = true
+                        }
+                    } else {
+                        HorizontalDivider(color = FerryColors.Hairline)
+                        SettingsRow(Icons.Rounded.Edit, "Fleet Name", trailing = app.store.effectiveFleetName) {
+                            showRenameFleetDialog = true
+                        }
+                        HorizontalDivider(color = FerryColors.Hairline)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Fleet Visible on LAN & Tailscale", color = FerryColors.Ink, fontSize = 14.sp)
+                                Text("Allow new devices to request to join", color = FerryColors.Sub, fontSize = 11.5.sp)
+                            }
+                            androidx.compose.material3.Switch(
+                                checked = state.fleetVisible,
+                                onCheckedChange = {
+                                    app.store.setFleetVisible(it)
+                                    app.refreshAdvertisement()
+                                }
+                            )
+                        }
+                        HorizontalDivider(color = FerryColors.Hairline)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("This Phone Can Approve Joins", color = FerryColors.Ink, fontSize = 14.sp)
+                                Text("Prompt here when a new device requests to join", color = FerryColors.Sub, fontSize = 11.5.sp)
+                            }
+                            androidx.compose.material3.Switch(
+                                checked = state.canApproveJoins,
+                                onCheckedChange = {
+                                    app.store.setCanApproveJoins(it)
+                                    app.refreshAdvertisement()
+                                }
                             )
                         }
                     }
@@ -263,7 +314,7 @@ fun DevicesTab(
                         HorizontalDivider(color = FerryColors.Hairline)
                         SettingsRow(
                             icon = Icons.Rounded.Delete,
-                            title = "Leave / Reset Pairing Key",
+                            title = "Leave / Reset Fleet",
                             tint = FerryColors.Coral,
                             onClick = { showResetConfirm = true }
                         )
@@ -477,6 +528,48 @@ fun DevicesTab(
             discovery = app.discovery,
             onAdded = { onToast(FerryToast(FerryToast.Kind.SUCCESS, it)) },
             onDismiss = { showAddHost = false }
+        )
+    }
+
+    if (showCreateFleetSheet) {
+        CreateFleetSheet(
+            defaultName = "${state.deviceName}'s Fleet",
+            onCreate = { name, visible ->
+                app.store.createFleet(name, visible)
+                app.refreshAdvertisement()
+                app.discovery.refresh()
+                showCreateFleetSheet = false
+                onToast(FerryToast(FerryToast.Kind.SUCCESS, "Created Fleet \"$name\""))
+            },
+            onDismiss = { showCreateFleetSheet = false }
+        )
+    }
+
+    if (showRenameFleetDialog) {
+        var draft by remember { mutableStateOf(app.store.effectiveFleetName) }
+        AlertDialog(
+            onDismissRequest = { showRenameFleetDialog = false },
+            containerColor = FerryColors.Surface,
+            title = { Text("Rename Fleet", color = FerryColors.Ink) },
+            text = {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it.take(32) },
+                    singleLine = true,
+                    label = { Text("Fleet name") }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    app.store.setFleetName(draft)
+                    app.refreshAdvertisement()
+                    onToast(FerryToast(FerryToast.Kind.SUCCESS, "Fleet renamed to \"${app.store.effectiveFleetName}\""))
+                    showRenameFleetDialog = false
+                }) { Text("Save", color = FerryColors.Lime) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameFleetDialog = false }) { Text("Cancel") }
+            }
         )
     }
 }

@@ -17,27 +17,42 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Discovers Ferry peers via Android NSD (_ferry._tcp.) on LAN plus cached and manual
- * Tailscale endpoints, and advertises this Android device over mDNS while receiving.
+ * Discovers Ferry peers and Fleets via Android NSD (_ferry._tcp.) on LAN plus Tailscale
+ * TXT hints, Fleet peer directory sync, and cached/manual endpoints.
+ * Explicitly binds private LAN probes to Wi-Fi SocketFactory so Tailscale Exit Nodes
+ * never swallow local Wi-Fi connections.
  */
 class FerryDiscovery(
     private val context: Context,
     private val store: FerryStore
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val nsdExecutor = Executors.newSingleThreadExecutor()
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
     private val _peers = MutableStateFlow<List<FerryPeer>>(emptyList())
     val peers: StateFlow<List<FerryPeer>> = _peers.asStateFlow()
 
+    private val _nearbyFleets = MutableStateFlow<List<DiscoveredFleet>>(emptyList())
+    val nearbyFleets: StateFlow<List<DiscoveredFleet>> = _nearbyFleets.asStateFlow()
+
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
 
+    // Keyed by "serviceName|host:port" so a single service can provide BOTH LAN and Tailscale IPs
     private val nsdEndpoints = ConcurrentHashMap<String, Triple<String, Int, ReachVia>>()
+    private val activeInfoCallbacks = ConcurrentHashMap<String, Any>()
+    private val legacyResolveQueue = ConcurrentLinkedQueue<NsdServiceInfo>()
+    private val legacyResolving = AtomicBoolean(false)
+
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -56,9 +71,15 @@ class FerryDiscovery(
                 resolveService(serviceInfo)
             }
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                if (nsdEndpoints.remove(serviceInfo.serviceName) != null) {
-                    scheduleDebouncedRefresh()
+                val prefix = "${serviceInfo.serviceName}|"
+                var removed = false
+                for (k in nsdEndpoints.keys.toList()) {
+                    if (k.startsWith(prefix)) {
+                        nsdEndpoints.remove(k)
+                        removed = true
+                    }
                 }
+                if (removed) scheduleDebouncedRefresh()
             }
             override fun onDiscoveryStopped(serviceType: String) {}
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
@@ -78,6 +99,16 @@ class FerryDiscovery(
     fun stopBrowsing() {
         discoveryListener?.let { l -> runCatching { nsdManager.stopServiceDiscovery(l) } }
         discoveryListener = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            for ((_, cb) in activeInfoCallbacks) {
+                runCatching {
+                    nsdManager.unregisterServiceInfoCallback(cb as NsdManager.ServiceInfoCallback)
+                }
+            }
+        }
+        activeInfoCallbacks.clear()
+        legacyResolveQueue.clear()
+        legacyResolving.set(false)
         debounceJob?.cancel()
         probeJob?.cancel()
         nsdEndpoints.clear()
@@ -91,7 +122,7 @@ class FerryDiscovery(
             .map { if (it.isLetterOrDigit() || it == '-') it else '-' }
             .joinToString("")
             .trim('-')
-            .take(24)
+            .take(20)
             .ifEmpty { "android" }
         val serviceName = "$cleanName-${store.deviceId.take(6)}"
 
@@ -103,8 +134,16 @@ class FerryDiscovery(
             setAttribute("id", store.deviceId)
             setAttribute("name", store.deviceName)
             setAttribute("platform", "android")
-            setAttribute("policy", store.policy.wireValue)
-            store.fleetKey?.fleetIdPrefix?.let { setAttribute("fleet", it) }
+            setAttribute("p", store.policy.wireValue)
+            localTailscaleIpv4()?.let { setAttribute("ts", it) }
+            val fk = store.fleetKey
+            if (fk != null && store.fleetVisible) {
+                setAttribute("fleet", fk.fleetIdPrefix)
+                setAttribute("fn", store.effectiveFleetName)
+                if (store.canApproveJoins) {
+                    setAttribute("ap", "1")
+                }
+            }
             if (inviting) setAttribute("inv", "1")
         }
 
@@ -128,48 +167,100 @@ class FerryDiscovery(
     @Suppress("DEPRECATION")
     private fun resolveService(serviceInfo: NsdServiceInfo) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val svcName = serviceInfo.serviceName
+            if (activeInfoCallbacks.containsKey(svcName)) return
             val cb = object : NsdManager.ServiceInfoCallback {
-                override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {}
-                override fun onServiceUpdated(updated: NsdServiceInfo) {
-                    val hostAddr = updated.hostAddresses.firstOrNull { it is Inet4Address }
-                        ?: updated.hostAddresses.firstOrNull()
-                    val host = hostAddr?.hostAddress?.substringBefore('%') ?: return
-                    val port = updated.port
-                    if (port > 0) {
-                        val via = if (FerryValidation.isTailscaleIp(host)) ReachVia.TAILSCALE else ReachVia.LAN
-                        nsdEndpoints[updated.serviceName] = Triple(host, port, via)
-                        scheduleDebouncedRefresh()
-                    }
-                    runCatching { nsdManager.unregisterServiceInfoCallback(this) }
+                override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                    activeInfoCallbacks.remove(svcName)
                 }
-                override fun onServiceLost() {}
-                override fun onServiceInfoCallbackUnregistered() {}
-            }
-            runCatching {
-                nsdManager.registerServiceInfoCallback(serviceInfo, { it.run() }, cb)
-            }
-        } else {
-            runCatching {
-                nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
-                    override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
-                    override fun onServiceResolved(resolved: NsdServiceInfo) {
-                        val host = resolved.host?.hostAddress?.substringBefore('%') ?: return
-                        val port = resolved.port
-                        if (port > 0) {
+                override fun onServiceUpdated(updated: NsdServiceInfo) {
+                    val port = updated.port
+                    if (port <= 0) return
+                    var addedAny = false
+                    for (addr in updated.hostAddresses) {
+                        if (addr is Inet4Address) {
+                            val host = addr.hostAddress?.substringBefore('%') ?: continue
                             val via = if (FerryValidation.isTailscaleIp(host)) ReachVia.TAILSCALE else ReachVia.LAN
-                            nsdEndpoints[resolved.serviceName] = Triple(host, port, via)
-                            scheduleDebouncedRefresh()
+                            nsdEndpoints["$svcName|$host:$port"] = Triple(host, port, via)
+                            addedAny = true
                         }
                     }
-                })
+                    // Also pick up Tailscale IP advertised in mDNS TXT (`ts=100.x.y.z`)
+                    updated.attributes["ts"]?.let { bytes ->
+                        val tsHost = String(bytes, Charsets.UTF_8).trim()
+                        if (FerryValidation.isTailscaleIp(tsHost)) {
+                            nsdEndpoints["$svcName|$tsHost:$port"] = Triple(tsHost, port, ReachVia.TAILSCALE)
+                            addedAny = true
+                        }
+                    }
+                    if (addedAny) {
+                        scheduleDebouncedRefresh()
+                    }
+                }
+                override fun onServiceLost() {
+                    activeInfoCallbacks.remove(svcName)
+                }
+                override fun onServiceInfoCallbackUnregistered() {
+                    activeInfoCallbacks.remove(svcName)
+                }
             }
+            activeInfoCallbacks[svcName] = cb
+            runCatching {
+                nsdManager.registerServiceInfoCallback(serviceInfo, nsdExecutor, cb)
+            }.onFailure {
+                activeInfoCallbacks.remove(svcName)
+            }
+        } else {
+            legacyResolveQueue.add(serviceInfo)
+            drainLegacyResolveQueue()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun drainLegacyResolveQueue() {
+        if (!legacyResolving.compareAndSet(false, true)) return
+        val next = legacyResolveQueue.poll()
+        if (next == null) {
+            legacyResolving.set(false)
+            return
+        }
+        runCatching {
+            nsdManager.resolveService(next, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                    legacyResolving.set(false)
+                    drainLegacyResolveQueue()
+                }
+                override fun onServiceResolved(resolved: NsdServiceInfo) {
+                    val port = resolved.port
+                    val svcName = resolved.serviceName
+                    if (port > 0) {
+                        val host = resolved.host?.hostAddress?.substringBefore('%')
+                        if (!host.isNullOrEmpty()) {
+                            val via = if (FerryValidation.isTailscaleIp(host)) ReachVia.TAILSCALE else ReachVia.LAN
+                            nsdEndpoints["$svcName|$host:$port"] = Triple(host, port, via)
+                        }
+                        resolved.attributes["ts"]?.let { bytes ->
+                            val tsHost = String(bytes, Charsets.UTF_8).trim()
+                            if (FerryValidation.isTailscaleIp(tsHost)) {
+                                nsdEndpoints["$svcName|$tsHost:$port"] = Triple(tsHost, port, ReachVia.TAILSCALE)
+                            }
+                        }
+                        scheduleDebouncedRefresh()
+                    }
+                    legacyResolving.set(false)
+                    drainLegacyResolveQueue()
+                }
+            })
+        }.onFailure {
+            legacyResolving.set(false)
+            drainLegacyResolveQueue()
         }
     }
 
     private fun scheduleDebouncedRefresh() {
         debounceJob?.cancel()
         debounceJob = scope.launch {
-            delay(160L)
+            delay(180L)
             refresh()
         }
     }
@@ -179,7 +270,7 @@ class FerryDiscovery(
         _isScanning.value = true
         probeJob = scope.launch {
             try {
-                probeAllCandidates()
+                probeAllCandidates(allowDirectoryFollowUp = true)
             } finally {
                 _isScanning.value = false
             }
@@ -189,7 +280,14 @@ class FerryDiscovery(
     suspend fun probeAddress(raw: String): FerryPeer? {
         val (host, port) = parseHostPort(raw.trim()) ?: return null
         val via = if (FerryValidation.isTailscaleIp(host)) ReachVia.TAILSCALE else ReachVia.LAN
-        val client = FerryClient(host, port, store.deviceId, store.fleetKey, timeoutSec = 2L)
+        val client = FerryClient(
+            host = host,
+            port = port,
+            deviceId = store.deviceId,
+            fleetKey = store.fleetKey,
+            timeoutSec = 2L,
+            socketFactory = FerryClient.socketFactoryForHost(context, host)
+        )
         val (info, verified, _) = runCatching { client.getInfo() }.getOrNull() ?: return null
         if (info.deviceId == store.deviceId) return null
         return FerryPeer(
@@ -200,6 +298,11 @@ class FerryDiscovery(
             port = port,
             via = via,
             fleetVerified = verified,
+            fleetId = info.fleetId,
+            fleetName = info.fleetName,
+            fleetVisible = info.fleetVisible,
+            canApproveJoins = info.canApproveJoins,
+            ips = info.ips,
             policy = info.policy,
             inviting = info.inviting,
             online = true,
@@ -208,7 +311,7 @@ class FerryDiscovery(
         )
     }
 
-    private suspend fun probeAllCandidates() {
+    private suspend fun probeAllCandidates(allowDirectoryFollowUp: Boolean) {
         val candidates = LinkedHashMap<String, Triple<String, Int, ReachVia>>()
         fun add(host: String, port: Int, via: ReachVia) {
             val key = "$host:$port"
@@ -242,7 +345,14 @@ class FerryDiscovery(
         val fk = store.fleetKey
         val probed = candidates.values.map { (host, port, via) ->
             scope.async {
-                val client = FerryClient(host, port, myId, fk, timeoutSec = 2L)
+                val client = FerryClient(
+                    host = host,
+                    port = port,
+                    deviceId = myId,
+                    fleetKey = fk,
+                    timeoutSec = 2L,
+                    socketFactory = FerryClient.socketFactoryForHost(context, host)
+                )
                 val res = runCatching { client.getInfo() }.getOrNull() ?: return@async null
                 val (info, verified, _) = res
                 if (info.deviceId == myId) return@async null
@@ -254,6 +364,11 @@ class FerryDiscovery(
                     port = port,
                     via = via,
                     fleetVerified = verified,
+                    fleetId = info.fleetId,
+                    fleetName = info.fleetName,
+                    fleetVisible = info.fleetVisible,
+                    canApproveJoins = info.canApproveJoins,
+                    ips = info.ips,
                     policy = info.policy,
                     inviting = info.inviting,
                     online = true,
@@ -264,6 +379,8 @@ class FerryDiscovery(
         }.awaitAll().filterNotNull()
 
         val byDevice = LinkedHashMap<String, FerryPeer>()
+        var newlyDiscoveredFromDirectory = false
+
         for (peer in probed) {
             if (peer.fleetVerified) {
                 store.upsertCachedPeer(
@@ -274,6 +391,18 @@ class FerryDiscovery(
                     folders = peer.folders,
                     temporary = peer.temporary
                 )
+                for (extraIp in peer.ips) {
+                    if (extraIp != peer.host) {
+                        store.upsertCachedPeer(
+                            deviceId = peer.deviceId,
+                            name = peer.name,
+                            platform = peer.platform,
+                            endpoint = "$extraIp:${peer.port}",
+                            folders = peer.folders,
+                            temporary = peer.temporary
+                        )
+                    }
+                }
             }
             val existing = byDevice[peer.deviceId]
             if (existing == null || peer.via.priority < existing.via.priority) {
@@ -281,7 +410,34 @@ class FerryDiscovery(
             }
         }
 
-        // Include offline cached fleet peers so user can see known devices
+        // Sync full Fleet peer directory (LAN + Tailscale IPs) from the first verified Fleet peer
+        if (allowDirectoryFollowUp && fk != null) {
+            val verifiedPeer = byDevice.values.firstOrNull { it.fleetVerified && it.online }
+            if (verifiedPeer != null) {
+                val beforeCount = store.current.cachedPeers.size
+                val dirClient = FerryClient(
+                    host = verifiedPeer.host,
+                    port = verifiedPeer.port,
+                    deviceId = myId,
+                    fleetKey = fk,
+                    timeoutSec = 2L,
+                    socketFactory = FerryClient.socketFactoryForHost(context, verifiedPeer.host)
+                )
+                runCatching { dirClient.getFleetPeers() }.getOrNull()?.let { dir ->
+                    store.mergeFleetPeers(dir)
+                    if (store.current.cachedPeers.size > beforeCount) {
+                        newlyDiscoveredFromDirectory = true
+                    }
+                }
+            }
+        }
+
+        if (newlyDiscoveredFromDirectory) {
+            probeAllCandidates(allowDirectoryFollowUp = false)
+            return
+        }
+
+        // Include offline cached fleet peers so user can see known fleet devices
         for (cached in store.current.cachedPeers.values) {
             if (cached.deviceId == myId || byDevice.containsKey(cached.deviceId)) continue
             val first = cached.endpoints.firstOrNull() ?: continue
@@ -310,6 +466,19 @@ class FerryDiscovery(
                 .thenBy { it.name.lowercase() }
         )
         _peers.value = sorted
+
+        // Group visible nearby Fleets (excluding the fleet we already belong to)
+        val myFleetId = fk?.fleetId
+        val grouped = sorted
+            .filter { it.online && !it.fleetVerified && it.fleetVisible && !it.fleetId.isNullOrBlank() && it.fleetId != myFleetId }
+            .groupBy { it.fleetId!! }
+            .map { (fid, members) ->
+                val displayName = members.firstNotNullOfOrNull { it.fleetName?.takeIf { n -> n.isNotBlank() } }
+                    ?: "Fleet ${fid.take(6)}"
+                DiscoveredFleet(fleetId = fid, fleetName = displayName, peers = members)
+            }
+            .sortedByDescending { it.approvers.size }
+        _nearbyFleets.value = grouped
     }
 
     private fun acquireMulticastLock() {
@@ -321,6 +490,23 @@ class FerryDiscovery(
             }
         }
     }
+
+    private fun localTailscaleIpv4(): String? = runCatching {
+        val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
+        while (ifaces.hasMoreElements()) {
+            val iface = ifaces.nextElement()
+            if (!iface.isUp || iface.isLoopback) continue
+            val addrs = iface.inetAddresses
+            while (addrs.hasMoreElements()) {
+                val addr = addrs.nextElement()
+                if (addr is Inet4Address) {
+                    val h = addr.hostAddress ?: continue
+                    if (FerryValidation.isTailscaleIp(h)) return h
+                }
+            }
+        }
+        null
+    }.getOrNull()
 
     companion object {
         fun parseHostPort(raw: String): Pair<String, Int>? {

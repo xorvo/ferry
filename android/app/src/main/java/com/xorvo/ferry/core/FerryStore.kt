@@ -22,6 +22,9 @@ data class FerryPersistedState(
     val port: Int = FerryConstants.DEFAULT_PORT,
     val policy: FerryPolicy = FerryPolicy.ASK,
     val fleetKeyHex: String? = null,
+    val fleetName: String? = null,
+    val fleetVisible: Boolean = true,
+    val canApproveJoins: Boolean = true,
     val blockedDevices: Set<String> = emptySet(),
     val cachedPeers: Map<String, CachedPeer> = emptyMap(),
     val manualHosts: List<String> = emptyList(),
@@ -77,7 +80,96 @@ class FerryStore(private val context: Context) {
     val fleetKey: FleetKey?
         get() = current.fleetKeyHex?.let { runCatching { FleetKey.fromHex(it) }.getOrNull() }
 
-    fun setFleetKey(key: FleetKey?) = mutate { it.copy(fleetKeyHex = key?.hex) }
+    val effectiveFleetName: String
+        get() = current.fleetName?.trim()?.takeIf { it.isNotEmpty() } ?: "My Fleet"
+
+    val fleetVisible: Boolean get() = current.fleetVisible
+    val canApproveJoins: Boolean get() = current.canApproveJoins
+
+    fun setFleetKey(key: FleetKey?) = mutate {
+        if (key == null) it.copy(fleetKeyHex = null, fleetName = null)
+        else it.copy(fleetKeyHex = key.hex)
+    }
+
+    fun createFleet(name: String, visible: Boolean = true): FleetKey {
+        val key = fleetKey ?: FleetKey.generate()
+        val cleanName = cleanDeviceName(name).ifEmpty { "My Fleet" }
+        mutate {
+            it.copy(
+                fleetKeyHex = key.hex,
+                fleetName = cleanName,
+                fleetVisible = visible,
+                canApproveJoins = true
+            )
+        }
+        return key
+    }
+
+    fun setFleetName(name: String) {
+        val clean = cleanDeviceName(name)
+        if (clean.isNotEmpty()) mutate { it.copy(fleetName = clean) }
+    }
+
+    fun setFleetVisible(visible: Boolean) = mutate { it.copy(fleetVisible = visible) }
+
+    fun setCanApproveJoins(can: Boolean) = mutate { it.copy(canApproveJoins = can) }
+
+    fun adoptFleetBundle(bundle: FleetBundle) {
+        val fk = FleetKey.fromHex(bundle.fleetKeyHex)
+        val now = System.currentTimeMillis() / 1000L
+        mutate { st ->
+            var peers = st.cachedPeers
+            for (p in bundle.knownPeers) {
+                if (p.deviceId == st.deviceId || p.endpoints.isEmpty()) continue
+                val existing = peers[p.deviceId]
+                val mergedEps = (p.endpoints + existing?.endpoints.orEmpty()).distinct().take(8)
+                peers = peers + (
+                    p.deviceId to CachedPeer(
+                        deviceId = p.deviceId,
+                        name = p.name,
+                        platform = p.platform,
+                        endpoints = mergedEps,
+                        lastSeen = now,
+                        folders = existing?.folders ?: listOf("Inbox"),
+                        temporary = existing?.temporary ?: true
+                    )
+                )
+            }
+            st.copy(
+                fleetKeyHex = fk.hex,
+                fleetName = bundle.fleetName.trim().ifEmpty { st.fleetName ?: "My Fleet" },
+                fleetVisible = bundle.fleetVisible,
+                cachedPeers = peers
+            )
+        }
+    }
+
+    fun mergeFleetPeers(resp: FleetPeersResponse) {
+        val now = System.currentTimeMillis() / 1000L
+        mutate { st ->
+            var peers = st.cachedPeers
+            for (p in resp.peers) {
+                if (p.deviceId == st.deviceId || p.endpoints.isEmpty()) continue
+                val existing = peers[p.deviceId]
+                val mergedEps = (p.endpoints + existing?.endpoints.orEmpty()).distinct().take(8)
+                peers = peers + (
+                    p.deviceId to CachedPeer(
+                        deviceId = p.deviceId,
+                        name = p.name,
+                        platform = p.platform,
+                        endpoints = mergedEps,
+                        lastSeen = now,
+                        folders = existing?.folders ?: listOf("Inbox"),
+                        temporary = existing?.temporary ?: true
+                    )
+                )
+            }
+            st.copy(
+                fleetName = st.fleetName?.takeIf { it.isNotBlank() } ?: resp.fleetName,
+                cachedPeers = peers
+            )
+        }
+    }
 
     fun ensureFleetKey(): FleetKey {
         fleetKey?.let { return it }

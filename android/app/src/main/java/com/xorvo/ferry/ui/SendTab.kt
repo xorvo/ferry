@@ -77,6 +77,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.xorvo.ferry.FerryApp
+import com.xorvo.ferry.core.DiscoveredFleet
 import com.xorvo.ferry.core.FerryClient
 import com.xorvo.ferry.core.FerryClientException
 import com.xorvo.ferry.core.FerryDestination
@@ -102,11 +103,16 @@ fun SendTab(
     val scope = rememberCoroutineScope()
     val state by app.store.state.collectAsState()
     val peers by app.discovery.peers.collectAsState()
+    val nearbyFleets by app.discovery.nearbyFleets.collectAsState()
     val isScanning by app.discovery.isScanning.collectAsState()
 
     val myDevices = remember(peers) { peers.filter { it.fleetVerified } }
     val nearbyPeers = remember(peers) { peers.filter { !it.fleetVerified && it.online } }
     val onlinePeers = remember(peers) { peers.filter { it.online } }
+    val hasFleet = state.fleetKeyHex != null
+
+    var joiningFleet by remember { mutableStateOf<DiscoveredFleet?>(null) }
+    var showCreateFleet by remember { mutableStateOf(false) }
 
     var selectedPeerId by remember { mutableStateOf<String?>(null) }
     val selectedPeer = remember(selectedPeerId, state.lastPeerId, onlinePeers) {
@@ -154,7 +160,14 @@ fun SendTab(
         activeJob = scope.launch {
             isSending = true
             waitingApprovalOn = null
-            val client = FerryClient(peer.host, peer.port, app.store.deviceId, app.store.fleetKey, 15L)
+            val client = FerryClient(
+                peer.host,
+                peer.port,
+                app.store.deviceId,
+                app.store.fleetKey,
+                15L,
+                FerryClient.socketFactoryForHost(context, peer.host)
+            )
             activeClient = client
             try {
                 val res = client.sendText(
@@ -198,7 +211,14 @@ fun SendTab(
             isSending = true
             waitingApprovalOn = null
             progress = TransferProgress("Preparing files…", 0L, 1L, 0.0, 0, uris.size)
-            val client = FerryClient(peer.host, peer.port, app.store.deviceId, app.store.fleetKey, 120L)
+            val client = FerryClient(
+                peer.host,
+                peer.port,
+                app.store.deviceId,
+                app.store.fleetKey,
+                120L,
+                FerryClient.socketFactoryForHost(context, peer.host)
+            )
             activeClient = client
             try {
                 val items = uris.mapIndexed { idx, uri ->
@@ -306,18 +326,34 @@ fun SendTab(
                 }
             }
 
+            // Visible Nearby Fleets (when not yet in a Fleet — tap Request to Join!)
+            if (!hasFleet && nearbyFleets.isNotEmpty()) {
+                item {
+                    SectionHeader("Nearby Fleets", "Long-term auto-accept")
+                }
+                items(nearbyFleets.size, key = { "fleet-${nearbyFleets[it].fleetId}" }) { idx ->
+                    val fleet = nearbyFleets[idx]
+                    NearbyFleetCard(
+                        fleet = fleet,
+                        onRequestJoin = { joiningFleet = fleet }
+                    )
+                }
+            }
+
             if (peers.isEmpty()) {
                 item {
                     EmptyDiscoveryCard(
                         isScanning = isScanning,
+                        hasFleet = hasFleet,
                         onScanAgain = { app.discovery.refresh() },
-                        onAddHost = { showAddHost = true }
+                        onAddHost = { showAddHost = true },
+                        onCreateFleet = { showCreateFleet = true }
                     )
                 }
             } else {
                 if (myDevices.isNotEmpty()) {
                     item {
-                        SectionHeader("My Devices", "${myDevices.count { it.online }} online")
+                        SectionHeader(app.store.effectiveFleetName, "${myDevices.count { it.online }} online")
                     }
                     items(myDevices.size, key = { myDevices[it].deviceId }) { idx ->
                         val peer = myDevices[idx]
@@ -336,8 +372,8 @@ fun SendTab(
                 if (nearbyPeers.isNotEmpty()) {
                     item {
                         SectionHeader(
-                            if (myDevices.isEmpty()) "Nearby Devices" else "Nearby",
-                            if (myDevices.isEmpty()) "Tap to pair or send" else null
+                            "Nearby Devices",
+                            "One-off AirDrop transfers"
                         )
                     }
                     items(nearbyPeers.size, key = { nearbyPeers[it].deviceId }) { idx ->
@@ -423,6 +459,36 @@ fun SendTab(
                 sendTextTo(selectedPeer, text, saveAsFile = save)
             },
             onDismiss = { showTextSheet = false }
+        )
+    }
+
+    joiningFleet?.let { fleet ->
+        FleetJoinWaitingSheet(
+            fleet = fleet,
+            store = app.store,
+            onJoined = { msg ->
+                app.refreshAdvertisement()
+                app.discovery.refresh()
+                onToast(FerryToast(FerryToast.Kind.SUCCESS, msg))
+            },
+            onError = { err ->
+                onToast(FerryToast(FerryToast.Kind.ERROR, err))
+            },
+            onDismiss = { joiningFleet = null }
+        )
+    }
+
+    if (showCreateFleet) {
+        CreateFleetSheet(
+            defaultName = "${state.deviceName}'s Fleet",
+            onCreate = { name, visible ->
+                app.store.createFleet(name, visible)
+                app.refreshAdvertisement()
+                app.discovery.refresh()
+                showCreateFleet = false
+                onToast(FerryToast(FerryToast.Kind.SUCCESS, "Created Fleet \"$name\""))
+            },
+            onDismiss = { showCreateFleet = false }
         )
     }
 }
@@ -746,10 +812,60 @@ private fun ActionTile(
 }
 
 @Composable
+private fun NearbyFleetCard(
+    fleet: DiscoveredFleet,
+    onRequestJoin: () -> Unit
+) {
+    Surface(
+        color = FerryColors.SurfaceSelected,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, FerryColors.Lime.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(14.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = fleet.fleetName,
+                    color = FerryColors.Ink,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp
+                )
+                Spacer(Modifier.height(2.dp))
+                val count = fleet.peers.count { it.online }
+                val devWord = if (count == 1) "device" else "devices"
+                Text(
+                    text = "$count $devWord online · ${fleet.viaSummary}",
+                    color = FerryColors.Sub,
+                    fontSize = 12.sp
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Button(
+                enabled = fleet.approvers.isNotEmpty(),
+                onClick = onRequestJoin,
+                colors = ButtonDefaults.buttonColors(containerColor = FerryColors.Lime, contentColor = Color.Black),
+                shape = CircleShape
+            ) {
+                Text(
+                    text = if (fleet.approvers.isNotEmpty()) "Request to Join" else "No Approver",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.5.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun EmptyDiscoveryCard(
     isScanning: Boolean,
+    hasFleet: Boolean,
     onScanAgain: () -> Unit,
-    onAddHost: () -> Unit
+    onAddHost: () -> Unit,
+    onCreateFleet: () -> Unit
 ) {
     Surface(
         color = FerryColors.Surface,
@@ -799,6 +915,12 @@ private fun EmptyDiscoveryCard(
                     shape = CircleShape
                 ) {
                     Text("Add Tailscale IP", fontWeight = FontWeight.Bold)
+                }
+            }
+            if (!hasFleet) {
+                Spacer(Modifier.height(10.dp))
+                TextButton(onClick = onCreateFleet) {
+                    Text("First device? Create a Fleet", color = FerryColors.Lime, fontWeight = FontWeight.SemiBold)
                 }
             }
         }

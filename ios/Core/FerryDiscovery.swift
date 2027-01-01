@@ -6,6 +6,7 @@ import Network
 @MainActor
 public final class FerryDiscovery: ObservableObject {
     @Published public private(set) var peers: [FerryPeer] = []
+    @Published public private(set) var nearbyFleets: [DiscoveredFleet] = []
     @Published public private(set) var isScanning: Bool = false
 
     private let store: FerryStore
@@ -102,6 +103,11 @@ public final class FerryDiscovery: ObservableObject {
             port: port,
             via: via,
             fleetVerified: verified,
+            fleetID: info.fleetID,
+            fleetName: info.fleetName,
+            fleetVisible: info.fleetVisible ?? false,
+            canApproveJoins: info.canApproveJoins ?? false,
+            ips: info.ips ?? [],
             policy: info.policy,
             inviting: info.inviting ?? false,
             online: true,
@@ -167,7 +173,7 @@ public final class FerryDiscovery: ObservableObject {
         }
     }
 
-    private func probeAllCandidates() async {
+    private func probeAllCandidates(allowDirectoryFollowUp: Bool = true) async {
         var candidates: [(host: String, port: UInt16, via: ReachVia)] = []
         var seen: Set<String> = []
 
@@ -224,6 +230,11 @@ public final class FerryDiscovery: ObservableObject {
                         port: cand.port,
                         via: cand.via,
                         fleetVerified: verified,
+                        fleetID: info.fleetID,
+                        fleetName: info.fleetName,
+                        fleetVisible: info.fleetVisible ?? false,
+                        canApproveJoins: info.canApproveJoins ?? false,
+                        ips: info.ips ?? [],
                         policy: info.policy,
                         inviting: info.inviting ?? false,
                         online: true,
@@ -243,6 +254,16 @@ public final class FerryDiscovery: ObservableObject {
                         folders: peer.folders,
                         temporary: peer.temporary
                     )
+                    for extraIP in peer.ips where extraIP != peer.host {
+                        store.upsertCachedPeer(
+                            deviceID: peer.deviceID,
+                            name: peer.name,
+                            platform: peer.platform,
+                            endpoint: "\(extraIP):\(peer.port)",
+                            folders: peer.folders,
+                            temporary: peer.temporary
+                        )
+                    }
                 }
                 if let existing = byDevice[peer.deviceID], existing.via <= peer.via {
                     continue
@@ -252,6 +273,19 @@ public final class FerryDiscovery: ObservableObject {
         }
 
         if Task.isCancelled { return }
+
+        // Pull full Fleet peer directory (LAN + Tailscale IPs) from the first verified peer
+        if allowDirectoryFollowUp, let fk, let firstVerified = byDevice.values.first(where: { $0.fleetVerified && $0.online }) {
+            let beforeCount = store.state.cachedPeers.count
+            let dirClient = FerryClient(host: firstVerified.host, port: firstVerified.port, deviceID: myID, fleetKey: fk, timeout: 2.0)
+            if let dir = try? await dirClient.getFleetPeers() {
+                store.mergeFleetPeers(dir)
+                if store.state.cachedPeers.count > beforeCount {
+                    await probeAllCandidates(allowDirectoryFollowUp: false)
+                    return
+                }
+            }
+        }
 
         // Include offline cached fleet peers so the user can see their known fleet
         for (_, cached) in store.state.cachedPeers where cached.deviceID != myID && byDevice[cached.deviceID] == nil {
@@ -281,6 +315,14 @@ public final class FerryDiscovery: ObservableObject {
             return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
         }
         self.peers = sorted
+
+        let myFleetID = fk?.fleetID
+        let fleetCandidates = sorted.filter { $0.online && !$0.fleetVerified && $0.fleetVisible && $0.fleetID != nil && $0.fleetID != myFleetID }
+        let grouped = Dictionary(grouping: fleetCandidates, by: { $0.fleetID! })
+        self.nearbyFleets = grouped.map { fid, members in
+            let name = members.compactMap(\.fleetName).first(where: { !$0.isEmpty }) ?? "Fleet \(fid.prefix(6))"
+            return DiscoveredFleet(fleetID: fid, fleetName: name, peers: members)
+        }.sorted { $0.approvers.count > $1.approvers.count }
     }
 
     private static func parseHostPort(_ raw: String) -> (String, UInt16)? {

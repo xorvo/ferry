@@ -553,4 +553,88 @@ public final class FerryClient {
         }
         return fleetKey
     }
+
+    public func getFleetPeers() async throws -> FleetPeersResponse {
+        let fp = try await ensureCertFP()
+        var req = URLRequest(url: try makeURL("/v2/fleet/peers"))
+        req.httpMethod = "GET"
+        applyAuth(to: &req, method: "GET", path: "/v2/fleet/peers", serverCertFP: fp)
+        let (data, resp) = try await session.data(for: req)
+        return try decodeOrThrow(FleetPeersResponse.self, data: data, response: resp)
+    }
+
+    public func submitFleetJoinRequest(
+        requestID: String,
+        myName: String,
+        clientPubHex: String
+    ) async throws -> (response: FleetJoinRequestResponse, serverCertFP: String) {
+        let fp = try await ensureCertFP()
+        let payload = FleetJoinRequestPayload(
+            requestID: requestID,
+            deviceID: deviceID,
+            name: myName,
+            platform: "ios",
+            clientEphemeralPub: clientPubHex
+        )
+        var req = URLRequest(url: try makeURL("/v2/fleet/join-request"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(payload)
+        let (data, resp) = try await session.data(for: req)
+        let decoded = try decodeOrThrow(FleetJoinRequestResponse.self, data: data, response: resp)
+        return (decoded, fp)
+    }
+
+    public func pollFleetJoinStatus(requestID: String, statusToken: String) async throws -> FleetJoinStatusResponse {
+        let path = "/v2/fleet/join-request/\(requestID)/status"
+        var req = URLRequest(url: try makeURL(path))
+        req.httpMethod = "GET"
+        req.setValue(deviceID, forHTTPHeaderField: "X-Ferry-Device-Id")
+        req.setValue(statusToken, forHTTPHeaderField: "X-Ferry-Upload-Token")
+        let (data, resp) = try await session.data(for: req)
+        return try decodeOrThrow(FleetJoinStatusResponse.self, data: data, response: resp)
+    }
+
+    public func cancelFleetJoin(requestID: String, statusToken: String) async {
+        let path = "/v2/fleet/join-request/\(requestID)"
+        guard let url = try? makeURL(path) else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "DELETE"
+        req.setValue(deviceID, forHTTPHeaderField: "X-Ferry-Device-Id")
+        req.setValue(statusToken, forHTTPHeaderField: "X-Ferry-Upload-Token")
+        _ = try? await session.data(for: req)
+    }
+
+    public func decryptApprovedBundle(
+        requestID: String,
+        serverCertFP: String,
+        clientPriv: Curve25519.KeyAgreement.PrivateKey,
+        status: FleetJoinStatusResponse
+    ) throws -> FleetBundle {
+        guard let sPubHex = status.serverEphemeralPub,
+              let sPubData = Data(hex: sPubHex),
+              let saltHex = status.salt,
+              let saltData = Data(hex: saltHex),
+              let nonceHex = status.nonce,
+              let ctHex = status.ciphertext else {
+            throw FerryCryptoError.decryptionFailed
+        }
+        let serverPub = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: sPubData)
+        let shared = try clientPriv.sharedSecretFromKeyAgreement(with: serverPub)
+        let sharedBytes = shared.withUnsafeBytes { Data($0) }
+        let aeadKey = FerryCrypto.deriveFleetApproveKey(
+            sharedSecret: sharedBytes,
+            salt: saltData,
+            serverCertFP: serverCertFP,
+            requestID: requestID
+        )
+        let pt = try FerryCrypto.decryptFleetBundle(
+            aeadKey: aeadKey,
+            nonceHex: nonceHex,
+            ciphertextHex: ctHex,
+            serverCertFP: serverCertFP,
+            requestID: requestID
+        )
+        return try JSONDecoder().decode(FleetBundle.self, from: pt)
+    }
 }
