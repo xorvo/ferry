@@ -1,0 +1,15 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Upper wing (dominant Ferry mark) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M3.03,3.03 L7.87,3.03 C8.70,3.03 9.52,3.27 10.23,3.74 L20.97,10.58 C21.56,10.94 21.32,11.65 20.61,11.65 L14.48,11.65 C13.77,11.65 13.18,12.00 12.71,12.47 L11.29,14.12 C10.82,14.60 10.11,14.60 9.64,14.01 L2.56,3.98 C2.21,3.50 2.56,3.03 3.03,3.03 Z" />
+    <!-- Lower reflected wing -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillAlpha="0.52"
+        android:pathData="M20.50,13.53 C21.09,13.53 21.32,14.24 20.73,14.60 L10.23,20.38 C9.52,20.73 8.70,20.97 7.87,20.97 L3.03,20.97 C2.56,20.97 2.21,20.38 2.56,19.91 L6.81,15.42 C7.28,14.95 7.87,14.71 8.58,14.71 L11.06,14.71 C11.76,14.71 12.35,14.48 12.83,14.01 L13.30,13.53 Z" />
+</vector>

@@ -663,6 +663,53 @@ enum FerryMacUpdater {
     }
 }
 
+// MARK: - Ferry Monochrome Twin-Wing Status Icon (Template NSImage)
+
+private enum FerryStatusIcon {
+    static func make(size: CGFloat = 16) -> NSImage {
+        let img = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
+            let s = rect.width / 24.0
+            func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: x * s, y: y * s) }
+
+            let upper = NSBezierPath()
+            upper.move(to: pt(3.03, 3.03))
+            upper.line(to: pt(7.87, 3.03))
+            upper.curve(to: pt(10.23, 3.74), controlPoint1: pt(8.70, 3.03), controlPoint2: pt(9.52, 3.27))
+            upper.line(to: pt(20.97, 10.58))
+            upper.curve(to: pt(20.61, 11.65), controlPoint1: pt(21.56, 10.94), controlPoint2: pt(21.32, 11.65))
+            upper.line(to: pt(14.48, 11.65))
+            upper.curve(to: pt(12.71, 12.47), controlPoint1: pt(13.77, 11.65), controlPoint2: pt(13.18, 12.00))
+            upper.line(to: pt(11.29, 14.12))
+            upper.curve(to: pt(9.64, 14.01), controlPoint1: pt(10.82, 14.60), controlPoint2: pt(10.11, 14.60))
+            upper.line(to: pt(2.56, 3.98))
+            upper.curve(to: pt(3.03, 3.03), controlPoint1: pt(2.21, 3.50), controlPoint2: pt(2.56, 3.03))
+            upper.close()
+            NSColor.black.setFill()
+            upper.fill()
+
+            let lower = NSBezierPath()
+            lower.move(to: pt(20.50, 13.53))
+            lower.curve(to: pt(20.73, 14.60), controlPoint1: pt(21.09, 13.53), controlPoint2: pt(21.32, 14.24))
+            lower.line(to: pt(10.23, 20.38))
+            lower.curve(to: pt(7.87, 20.97), controlPoint1: pt(9.52, 20.73), controlPoint2: pt(8.70, 20.97))
+            lower.line(to: pt(3.03, 20.97))
+            lower.curve(to: pt(2.56, 19.91), controlPoint1: pt(2.56, 20.97), controlPoint2: pt(2.21, 20.38))
+            lower.line(to: pt(6.81, 15.42))
+            lower.curve(to: pt(8.58, 14.71), controlPoint1: pt(7.28, 14.95), controlPoint2: pt(7.87, 14.71))
+            lower.line(to: pt(11.06, 14.71))
+            lower.curve(to: pt(12.83, 14.01), controlPoint1: pt(11.76, 14.71), controlPoint2: pt(12.35, 14.48))
+            lower.line(to: pt(13.30, 13.53))
+            lower.close()
+            NSColor.black.withAlphaComponent(0.52).setFill()
+            lower.fill()
+            return true
+        }
+        img.isTemplate = true
+        img.accessibilityDescription = "Ferry"
+        return img
+    }
+}
+
 // MARK: - AppKit Menu Bar Controller (Zero-Gap NSPopover)
 
 @MainActor
@@ -710,7 +757,7 @@ final class FerryMenuController: NSObject, NSApplicationDelegate, NSPopoverDeleg
             )
             button.toolTip = "Ferry receiving \(active.currentFile) (\(active.percentInt)%)"
         } else if model.totalPendingCount > 0 {
-            button.image = NSImage(systemSymbolName: "tray.and.arrow.down.fill", accessibilityDescription: "Ferry pending")
+            button.image = FerryStatusIcon.make(size: 16)
             button.attributedTitle = NSAttributedString(
                 string: " \(model.totalPendingCount)",
                 attributes: [
@@ -719,7 +766,7 @@ final class FerryMenuController: NSObject, NSApplicationDelegate, NSPopoverDeleg
             )
             button.toolTip = "Ferry · \(model.totalPendingCount) awaiting approval"
         } else {
-            button.image = NSImage(systemSymbolName: "paperplane.fill", accessibilityDescription: "Ferry")
+            button.image = FerryStatusIcon.make(size: 16)
             button.title = ""
             let fleet = model.snapshot?.fleetName ?? "Ferry"
             button.toolTip = model.isDaemonRunning ? "Ferry · \(fleet)" : "Ferry (daemon stopped)"

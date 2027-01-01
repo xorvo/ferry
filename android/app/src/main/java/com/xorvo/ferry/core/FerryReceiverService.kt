@@ -15,6 +15,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import com.xorvo.ferry.FerryApp
 import com.xorvo.ferry.MainActivity
+import com.xorvo.ferry.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -131,7 +132,8 @@ class FerryReceiverService : Service() {
         )
 
         val builder = NotificationCompat.Builder(this, CHANNEL_STATUS)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setSmallIcon(R.drawable.ic_stat_ferry)
+            .setColor(FERRY_ACCENT_COLOR)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
@@ -141,7 +143,7 @@ class FerryReceiverService : Service() {
             val pct = (progress.fraction * 100f).toInt()
             val speedSuffix = progress.speedText?.let { " · $it" }.orEmpty()
             builder
-                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setSmallIcon(R.drawable.ic_stat_ferry)
                 .setContentTitle("Receiving from ${progress.senderName} ($pct%$speedSuffix)")
                 .setContentText(progress.currentFile)
                 .setProgress(100, pct, false)
@@ -160,6 +162,7 @@ class FerryReceiverService : Service() {
         const val CHANNEL_STATUS = "ferry_status"
         const val CHANNEL_ARRIVALS = "ferry_arrivals"
         private const val STATUS_NOTIFICATION_ID = 7337
+        private const val FERRY_ACCENT_COLOR = 0xFFC1FC4C.toInt()
 
         fun start(context: Context) {
             val i = Intent(context, FerryReceiverService::class.java).setAction(ACTION_START)
@@ -223,7 +226,8 @@ class FerryReceiverService : Service() {
             val body = "${rec.title} from ${rec.senderName}"
 
             val note = NotificationCompat.Builder(context, CHANNEL_ARRIVALS)
-                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setSmallIcon(R.drawable.ic_stat_ferry)
+                .setColor(FERRY_ACCENT_COLOR)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setAutoCancel(true)
@@ -247,7 +251,8 @@ class FerryReceiverService : Service() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
             val note = NotificationCompat.Builder(context, CHANNEL_ARRIVALS)
-                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setSmallIcon(R.drawable.ic_stat_ferry)
+                .setColor(FERRY_ACCENT_COLOR)
                 .setContentTitle("Ferry · From ${offer.senderName}")
                 .setContentText("${offer.summary} — tap to accept")
                 .setAutoCancel(true)
@@ -270,7 +275,8 @@ class FerryReceiverService : Service() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
             val note = NotificationCompat.Builder(context, CHANNEL_ARRIVALS)
-                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setSmallIcon(R.drawable.ic_stat_ferry)
+                .setColor(FERRY_ACCENT_COLOR)
                 .setContentTitle("Ferry Fleet · ${req.name}")
                 .setContentText("Wants to join \"$fleetName\" (code ${req.safetyCode}) — tap to approve")
                 .setAutoCancel(true)
