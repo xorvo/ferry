@@ -3,3 +3,9 @@
 /macos/.build/
 .DS_Store
 ios/*.xcodeproj/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.jks
+*.keystore

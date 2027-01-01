@@ -468,7 +468,7 @@ public struct FerryPeer: Identifiable, Equatable {
         switch platform.lowercased() {
         case "macos": return "desktopcomputer"
         case "linux": return "server.rack"
-        case "ios": return "iphone"
+        case "ios", "android": return "iphone"
         default: return "laptopcomputer"
         }
     }
