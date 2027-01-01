@@ -10,10 +10,10 @@ use crate::{
     },
     protocol::{
         CommitItem, CommitRequest, CommitResponse, ErrorResponse, FleetBundle, FleetJoinRequest,
-        FleetJoinRequestResponse, FleetJoinStatusResponse, FleetPeersResponse, InfoResponse,
-        ItemUploadResponse, JoinFinishRequest, JoinFinishResponse, JoinStartRequest,
-        JoinStartResponse, OfferItem, OfferKind, OfferRequest, OfferResponse, PROTOCOL_VERSION,
-        SavedItem, TransferStatusResponse,
+        FleetJoinRequestResponse, FleetJoinStatusResponse, FleetPeerInfo, FleetPeersResponse,
+        FleetPeersSyncRequest, InfoResponse, ItemUploadResponse, JoinFinishRequest,
+        JoinFinishResponse, JoinStartRequest, JoinStartResponse, OfferItem, OfferKind,
+        OfferRequest, OfferResponse, PROTOCOL_VERSION, SavedItem, TransferStatusResponse,
     },
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -633,6 +633,26 @@ impl ClientConn {
         let (status, body) = self
             .send_request(Method::GET, "/v2/fleet/peers", empty_body(), None, None)
             .await?;
+        Self::parse_json_or_err(status, &body)
+    }
+
+    pub async fn sync_fleet_peers(
+        &mut self,
+        peers: Vec<FleetPeerInfo>,
+    ) -> Result<FleetPeersResponse> {
+        let req = FleetPeersSyncRequest { peers };
+        let (status, body) = self
+            .send_request(
+                Method::POST,
+                "/v2/fleet/peers",
+                json_body(&req)?,
+                Some("application/json"),
+                None,
+            )
+            .await?;
+        if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
+            return self.get_fleet_peers().await;
+        }
         Self::parse_json_or_err(status, &body)
     }
 

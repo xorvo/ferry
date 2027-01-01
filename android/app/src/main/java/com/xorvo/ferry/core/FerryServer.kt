@@ -533,8 +533,26 @@ class FerryServer(
             return trustErr
         }
 
-        if (method == "GET" && path == "/v2/fleet/peers") {
-            if (trust != AuthTrust.FLEET) return 403 to errJson("Fleet authentication required")
+        if ((method == "GET" || method == "POST") && path == "/v2/fleet/peers") {
+            if (trust != AuthTrust.FLEET) {
+                if (contentLength > 0) drainRemaining(input, contentLength)
+                return 403 to errJson("Fleet authentication required")
+            }
+            if (method == "POST") {
+                val body = readBoundedBody(input, contentLength) ?: return 400 to errJson("Body too large")
+                val syncReq = runCatching {
+                    FerryJson.decodeFromString<FleetPeersSyncRequest>(String(body, Charsets.UTF_8))
+                }.getOrNull()
+                if (syncReq != null && syncReq.peers.isNotEmpty()) {
+                    store.mergeFleetPeers(
+                        FleetPeersResponse(
+                            fleetName = store.effectiveFleetName,
+                            fleetVisible = store.fleetVisible,
+                            peers = syncReq.peers
+                        )
+                    )
+                }
+            }
             return 200 to FerryJson.encodeToString(
                 FleetPeersResponse(
                     fleetName = store.effectiveFleetName,

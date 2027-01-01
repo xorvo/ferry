@@ -532,6 +532,23 @@ class FerryClient(
         executeJson(req)
     }
 
+    suspend fun syncFleetPeers(peers: List<FleetPeerInfo>): FleetPeersResponse = withContext(Dispatchers.IO) {
+        val fp = ensureCertFp()
+        val body = FerryJson.encodeToString(FleetPeersSyncRequest(peers = peers)).toRequestBody(JSON_MEDIA)
+        val req = Request.Builder()
+            .url("${baseUrl()}/v2/fleet/peers")
+            .post(body)
+            .apply { applyAuth(this, "POST", "/v2/fleet/peers", fp) }
+            .build()
+        try {
+            executeJson(req)
+        } catch (e: FerryClientException) {
+            if (e.code == FerryClientException.Kind.NETWORK) throw e
+            // Fall back to GET /v2/fleet/peers for older peers that predate bidirectional sync
+            getFleetPeers()
+        }
+    }
+
     suspend fun submitFleetJoinRequest(
         requestId: String,
         myName: String,

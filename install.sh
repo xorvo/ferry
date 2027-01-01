@@ -60,7 +60,7 @@ After=network-online.target
 
 [Service]
 ExecStart="%h/.local/bin/ferry" daemon
-Restart=on-failure
+Restart=always
 RestartSec=5
 UMask=0077
 NoNewPrivileges=yes

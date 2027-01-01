@@ -17,9 +17,10 @@ use crate::{
         ActiveTransferProgress, CommitRequest, CommitResponse, ControlRequest, ControlResponse,
         DaemonStateSnapshot, ErrorResponse, FleetBundle, FleetJoinRequest,
         FleetJoinRequestResponse, FleetJoinStatusResponse, FleetPeerInfo, FleetPeersResponse,
-        InfoResponse, ItemUploadResponse, JoinFinishRequest, JoinFinishResponse, JoinStartRequest,
-        JoinStartResponse, OfferDecision, OfferKind, OfferRequest, OfferResponse, PROTOCOL_VERSION,
-        PendingJoinSummary, PendingOfferSummary, RecentReceived, TransferStatusResponse,
+        FleetPeersSyncRequest, InfoResponse, ItemUploadResponse, JoinFinishRequest,
+        JoinFinishResponse, JoinStartRequest, JoinStartResponse, OfferDecision, OfferKind,
+        OfferRequest, OfferResponse, PROTOCOL_VERSION, PendingJoinSummary, PendingOfferSummary,
+        RecentReceived, TransferStatusResponse,
     },
     storage::{self, StagedFolderItem},
 };
@@ -1455,6 +1456,19 @@ async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Response<Full
         if trust != AuthTrust::Fleet {
             return err_resp(StatusCode::FORBIDDEN, "Fleet authentication required");
         }
+        return handle_fleet_peers(&state, &cfg);
+    }
+
+    if method == Method::POST && path == "/v2/fleet/peers" {
+        if trust != AuthTrust::Fleet {
+            return err_resp(StatusCode::FORBIDDEN, "Fleet authentication required");
+        }
+        let sync_req: FleetPeersSyncRequest = match read_json_body(req.into_body()).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        let now = expiry::now().unwrap_or(0);
+        let _ = PeerCache::merge_fleet_peers(&state.identity.device_id, &sync_req.peers, now);
         return handle_fleet_peers(&state, &cfg);
     }
 

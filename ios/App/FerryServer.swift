@@ -625,9 +625,20 @@ private final class ServerEngine {
         let auth = checkAuth(method: method, path: path, headers: headers)
         if case .rejected(let resp) = auth { return resp }
 
-        if method == "GET" && path == "/v2/fleet/peers" {
+        if (method == "GET" || method == "POST") && path == "/v2/fleet/peers" {
             guard case .fleet = auth, let store else {
                 return .error(403, "Fleet authentication required")
+            }
+            if method == "POST",
+               let syncReq = try? JSONDecoder().decode(FleetPeersSyncRequest.self, from: body) {
+                let incomingResp = FleetPeersResponse(
+                    fleetName: store.effectiveFleetName,
+                    fleetVisible: store.fleetVisible,
+                    peers: syncReq.peers
+                )
+                DispatchQueue.main.sync {
+                    store.mergeFleetPeers(incomingResp)
+                }
             }
             let resp = FleetPeersResponse(
                 fleetName: store.effectiveFleetName,

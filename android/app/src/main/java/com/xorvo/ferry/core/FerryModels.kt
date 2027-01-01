@@ -308,6 +308,11 @@ data class FleetPeersResponse(
 )
 
 @Serializable
+data class FleetPeersSyncRequest(
+    val peers: List<FleetPeerInfo> = emptyList()
+)
+
+@Serializable
 data class FleetJoinRequest(
     @SerialName("request_id") val requestId: String,
     @SerialName("device_id") val deviceId: String,

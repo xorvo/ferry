@@ -235,6 +235,12 @@ pub struct FleetPeersResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetPeersSyncRequest {
+    #[serde(default)]
+    pub peers: Vec<FleetPeerInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FleetJoinRequest {
     pub request_id: String,
     pub device_id: String,

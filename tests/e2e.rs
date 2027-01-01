@@ -463,6 +463,60 @@ fn fleet_visibility_approver_and_request_to_join() {
         assert!(!hidden_info.fleet_visible);
         assert!(!hidden_info.can_approve_joins);
         assert_eq!(hidden_info.fleet_name, None);
+
+        // 7. Bidirectional Fleet directory sync (POST /v2/fleet/peers):
+        // Phone A registers with the hub, then Phone B syncs and learns about Phone A!
+        let fk = ferry::crypto::FleetKey::from_hex(&bundle.fleet_key_hex).unwrap();
+        let phone_a_id = ferry::crypto::random_hex(16);
+        let phone_b_id = ferry::crypto::random_hex(16);
+
+        let mut conn_a = ferry::client::ClientConn::connect(
+            addr,
+            phone_a_id.clone(),
+            Some(fk.clone()),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let resp_a = conn_a
+            .sync_fleet_peers(vec![ferry::protocol::FleetPeerInfo {
+                device_id: phone_a_id.clone(),
+                name: "Horvo iPhone".into(),
+                platform: "ios".into(),
+                endpoints: vec!["100.93.157.121:7337".into(), "192.168.50.88:7337".into()],
+            }])
+            .await
+            .unwrap();
+        assert!(resp_a.peers.iter().any(|p| p.device_id == phone_a_id));
+
+        let mut conn_b = ferry::client::ClientConn::connect(
+            addr,
+            phone_b_id.clone(),
+            Some(fk),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let resp_b = conn_b
+            .sync_fleet_peers(vec![ferry::protocol::FleetPeerInfo {
+                device_id: phone_b_id.clone(),
+                name: "Galaxy Fold".into(),
+                platform: "android".into(),
+                endpoints: vec!["100.69.107.65:7337".into(), "192.168.50.173:7337".into()],
+            }])
+            .await
+            .unwrap();
+        let learned_a = resp_b
+            .peers
+            .iter()
+            .find(|p| p.device_id == phone_a_id)
+            .expect("Phone B must learn Phone A from the Fleet hub");
+        assert_eq!(learned_a.name, "Horvo iPhone");
+        assert!(
+            learned_a
+                .endpoints
+                .contains(&"100.93.157.121:7337".to_owned())
+        );
     });
 }
 

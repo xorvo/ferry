@@ -410,11 +410,38 @@ class FerryDiscovery(
             }
         }
 
-        // Sync full Fleet peer directory (LAN + Tailscale IPs) from the first verified Fleet peer
+        // Bidirectional Fleet peer directory sync (LAN + Tailscale IPs) so this phone
+        // registers itself on the hub and learns about every other Fleet device (even if asleep).
         if (allowDirectoryFollowUp && fk != null) {
             val verifiedPeer = byDevice.values.firstOrNull { it.fleetVerified && it.online }
             if (verifiedPeer != null) {
-                val beforeCount = store.current.cachedPeers.size
+                val beforeSnapshot = store.current.cachedPeers.flatMap { (id, p) ->
+                    p.endpoints.map { "$id|$it" }
+                }.toSet()
+                val outgoing = buildList {
+                    val selfEps = localAllIpv4().map { "$it:${FerryConstants.DEFAULT_PORT}" }
+                    if (selfEps.isNotEmpty()) {
+                        add(
+                            FleetPeerInfo(
+                                deviceId = myId,
+                                name = store.deviceName,
+                                platform = "android",
+                                endpoints = selfEps
+                            )
+                        )
+                    }
+                    for (cp in store.current.cachedPeers.values) {
+                        if (cp.deviceId == myId || cp.endpoints.isEmpty()) continue
+                        add(
+                            FleetPeerInfo(
+                                deviceId = cp.deviceId,
+                                name = cp.name,
+                                platform = cp.platform,
+                                endpoints = cp.endpoints
+                            )
+                        )
+                    }
+                }
                 val dirClient = FerryClient(
                     host = verifiedPeer.host,
                     port = verifiedPeer.port,
@@ -423,9 +450,12 @@ class FerryDiscovery(
                     timeoutSec = 2L,
                     socketFactory = FerryClient.socketFactoryForHost(context, verifiedPeer.host)
                 )
-                runCatching { dirClient.getFleetPeers() }.getOrNull()?.let { dir ->
+                runCatching { dirClient.syncFleetPeers(outgoing) }.getOrNull()?.let { dir ->
                     store.mergeFleetPeers(dir)
-                    if (store.current.cachedPeers.size > beforeCount) {
+                    val afterSnapshot = store.current.cachedPeers.flatMap { (id, p) ->
+                        p.endpoints.map { "$id|$it" }
+                    }.toSet()
+                    if ((afterSnapshot - beforeSnapshot).isNotEmpty()) {
                         newlyDiscoveredFromDirectory = true
                     }
                 }
@@ -491,8 +521,9 @@ class FerryDiscovery(
         }
     }
 
-    private fun localTailscaleIpv4(): String? = runCatching {
-        val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
+    private fun localAllIpv4(): List<String> = runCatching {
+        val out = mutableListOf<String>()
+        val ifaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
         while (ifaces.hasMoreElements()) {
             val iface = ifaces.nextElement()
             if (!iface.isUp || iface.isLoopback) continue
@@ -501,12 +532,16 @@ class FerryDiscovery(
                 val addr = addrs.nextElement()
                 if (addr is Inet4Address) {
                     val h = addr.hostAddress ?: continue
-                    if (FerryValidation.isTailscaleIp(h)) return h
+                    if (!h.startsWith("169.254.") && !out.contains(h)) {
+                        out.add(h)
+                    }
                 }
             }
         }
-        null
-    }.getOrNull()
+        out
+    }.getOrDefault(emptyList())
+
+    private fun localTailscaleIpv4(): String? = localAllIpv4().firstOrNull { FerryValidation.isTailscaleIp(it) }
 
     companion object {
         fun parseHostPort(raw: String): Pair<String, Int>? {

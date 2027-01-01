@@ -12,6 +12,7 @@ public final class FerryDiscovery: ObservableObject {
     private let store: FerryStore
     private var browser: NWBrowser?
     private var endpointByService: [NWEndpoint: (host: String, port: UInt16, via: ReachVia)] = [:]
+    private var tailscaleHintByService: [NWEndpoint: (host: String, port: UInt16)] = [:]
     private var probeTask: Task<Void, Never>?
     private var debounceTask: Task<Void, Never>?
 
@@ -32,19 +33,25 @@ public final class FerryDiscovery: ObservableObject {
                 for change in changes {
                     switch change {
                     case .removed(let res):
-                        if self.endpointByService.removeValue(forKey: res.endpoint) != nil {
+                        if self.endpointByService.removeValue(forKey: res.endpoint) != nil
+                            || self.tailscaleHintByService.removeValue(forKey: res.endpoint) != nil {
                             changed = true
                         }
                     case .added(let res):
+                        if self.recordBonjourMetadata(res) { changed = true }
                         self.resolveBonjour(res.endpoint)
                     case .changed(_, let newRes, _):
+                        if self.recordBonjourMetadata(newRes) { changed = true }
                         self.resolveBonjour(newRes.endpoint)
                     default:
                         break
                     }
                 }
-                for res in results where self.endpointByService[res.endpoint] == nil {
-                    self.resolveBonjour(res.endpoint)
+                for res in results {
+                    if self.recordBonjourMetadata(res) { changed = true }
+                    if self.endpointByService[res.endpoint] == nil {
+                        self.resolveBonjour(res.endpoint)
+                    }
                 }
                 if changed {
                     self.scheduleDebouncedRefresh()
@@ -64,6 +71,7 @@ public final class FerryDiscovery: ObservableObject {
         probeTask?.cancel()
         probeTask = nil
         endpointByService.removeAll()
+        tailscaleHintByService.removeAll()
         isScanning = false
     }
 
@@ -125,8 +133,28 @@ public final class FerryDiscovery: ObservableObject {
         }
     }
 
+    private func recordBonjourMetadata(_ res: NWBrowser.Result) -> Bool {
+        guard case .bonjour(let txt) = res.metadata else { return false }
+        let dict = txt.dictionary
+        if let ts = dict["ts"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           FerryValidation.isTailscaleIP(ts) {
+            let port = endpointByService[res.endpoint]?.port ?? FerryConstants.defaultPort
+            let prev = tailscaleHintByService[res.endpoint]
+            if prev?.host != ts || prev?.port != port {
+                tailscaleHintByService[res.endpoint] = (ts, port)
+                return true
+            }
+        }
+        return false
+    }
+
     private func resolveBonjour(_ endpoint: NWEndpoint) {
-        let conn = NWConnection(to: endpoint, using: .tcp)
+        let tcpParams = NWParameters.tcp
+        tcpParams.includePeerToPeer = true
+        if let ipOpts = tcpParams.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
+            ipOpts.version = .v4
+        }
+        let conn = NWConnection(to: endpoint, using: tcpParams)
         let queue = DispatchQueue(label: "com.xorvo.ferry.resolve")
         conn.stateUpdateHandler = { [weak self] state in
             switch state {
@@ -135,13 +163,16 @@ public final class FerryDiscovery: ObservableObject {
                    case .hostPort(let host, let port) = remote {
                     let hostStr = Self.cleanHost(host)
                     let portVal = port.rawValue
-                    let via: ReachVia = FerryValidation.isTailscaleIP(hostStr) ? .tailscale : .lan
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        let existing = self.endpointByService[endpoint]
-                        if existing?.host != hostStr || existing?.port != portVal {
-                            self.endpointByService[endpoint] = (hostStr, portVal, via)
-                            self.scheduleDebouncedRefresh()
+                    // Skip link-local IPv6 addresses that cannot be reached without scope IDs
+                    if !hostStr.contains(":") {
+                        let via: ReachVia = FerryValidation.isTailscaleIP(hostStr) ? .tailscale : .lan
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            let existing = self.endpointByService[endpoint]
+                            if existing?.host != hostStr || existing?.port != portVal {
+                                self.endpointByService[endpoint] = (hostStr, portVal, via)
+                                self.scheduleDebouncedRefresh()
+                            }
                         }
                     }
                 }
@@ -186,6 +217,9 @@ public final class FerryDiscovery: ObservableObject {
 
         for (_, ep) in endpointByService {
             add(ep.host, ep.port, ep.via)
+        }
+        for (_, ts) in tailscaleHintByService {
+            add(ts.host, ts.port, .tailscale)
         }
         for (_, cached) in store.state.cachedPeers {
             for ep in cached.endpoints {
@@ -274,13 +308,33 @@ public final class FerryDiscovery: ObservableObject {
 
         if Task.isCancelled { return }
 
-        // Pull full Fleet peer directory (LAN + Tailscale IPs) from the first verified peer
+        // Bidirectional Fleet peer directory sync (LAN + Tailscale IPs) so every Fleet
+        // device registers itself with the hub and learns about all other Fleet devices.
         if allowDirectoryFollowUp, let fk, let firstVerified = byDevice.values.first(where: { $0.fleetVerified && $0.online }) {
-            let beforeCount = store.state.cachedPeers.count
+            let beforeSnapshot = Set(store.state.cachedPeers.flatMap { id, p in p.endpoints.map { "\(id)|\($0)" } })
+            var outgoing: [FleetPeerInfo] = []
+            let selfEps = FerryNet.localIPv4Addresses().map { "\($0):\(FerryConstants.defaultPort)" }
+            if !selfEps.isEmpty {
+                outgoing.append(FleetPeerInfo(
+                    deviceID: myID,
+                    name: store.deviceName,
+                    platform: "ios",
+                    endpoints: selfEps
+                ))
+            }
+            for (_, cp) in store.state.cachedPeers where cp.deviceID != myID && !cp.endpoints.isEmpty {
+                outgoing.append(FleetPeerInfo(
+                    deviceID: cp.deviceID,
+                    name: cp.name,
+                    platform: cp.platform,
+                    endpoints: cp.endpoints
+                ))
+            }
             let dirClient = FerryClient(host: firstVerified.host, port: firstVerified.port, deviceID: myID, fleetKey: fk, timeout: 2.0)
-            if let dir = try? await dirClient.getFleetPeers() {
+            if let dir = try? await dirClient.syncFleetPeers(outgoing) {
                 store.mergeFleetPeers(dir)
-                if store.state.cachedPeers.count > beforeCount {
+                let afterSnapshot = Set(store.state.cachedPeers.flatMap { id, p in p.endpoints.map { "\(id)|\($0)" } })
+                if !afterSnapshot.subtracting(beforeSnapshot).isEmpty {
                     await probeAllCandidates(allowDirectoryFollowUp: false)
                     return
                 }

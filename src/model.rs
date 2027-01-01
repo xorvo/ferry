@@ -425,6 +425,73 @@ impl PeerCache {
         f.persist(dir.join("peers.json"))?;
         Ok(())
     }
+
+    pub fn merge_fleet_peers(
+        self_device_id: &str,
+        incoming: &[crate::protocol::FleetPeerInfo],
+        now: u64,
+    ) -> Result<bool> {
+        let lock = lock_file("peers.lock")?;
+        lock.lock()?;
+        let mut cache = Self::read()?;
+        let mut changed = false;
+        for info in incoming {
+            if info.device_id.is_empty() || info.device_id == self_device_id {
+                continue;
+            }
+            let parsed_addrs: Vec<SocketAddr> = info
+                .endpoints
+                .iter()
+                .filter_map(|e| e.parse::<SocketAddr>().ok())
+                .collect();
+            if parsed_addrs.is_empty() {
+                continue;
+            }
+            if let Some(existing) = cache.peers.get_mut(&info.device_id) {
+                if !info.name.is_empty() && existing.name != info.name {
+                    existing.name = info.name.clone();
+                    changed = true;
+                }
+                if !info.platform.is_empty() && existing.platform != info.platform {
+                    existing.platform = info.platform.clone();
+                    changed = true;
+                }
+                for addr in parsed_addrs.into_iter().rev() {
+                    if !existing.addrs.contains(&addr) {
+                        existing.addrs.insert(0, addr);
+                        changed = true;
+                    }
+                }
+                existing.addrs.truncate(8);
+                if existing.last_seen < now {
+                    existing.last_seen = now;
+                }
+            } else {
+                cache.peers.insert(
+                    info.device_id.clone(),
+                    CachedPeer {
+                        device_id: info.device_id.clone(),
+                        name: info.name.clone(),
+                        platform: info.platform.clone(),
+                        addrs: parsed_addrs.into_iter().take(8).collect(),
+                        last_seen: now,
+                        folders: vec!["Inbox".to_owned()],
+                        temporary: true,
+                    },
+                );
+                changed = true;
+            }
+        }
+        if changed {
+            let dir = state()?;
+            private_dir(&dir)?;
+            let f = NamedTempFile::new_in(&dir)?;
+            serde_json::to_writer_pretty(&f, &cache)?;
+            f.as_file().sync_all()?;
+            f.persist(dir.join("peers.json"))?;
+        }
+        Ok(changed)
+    }
 }
 
 #[cfg(test)]

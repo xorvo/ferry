@@ -1086,10 +1086,16 @@ async fn run(command: Option<Command>) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let cli = Cli::parse();
     unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        if matches!(cli.command, Some(Command::Daemon { .. })) {
+            // Never let a disconnected TCP/Unix client kill the background daemon with SIGPIPE.
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        } else {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
     }
-    match run(Cli::parse().command).await {
+    match run(cli.command).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("ferry: {e:#}");

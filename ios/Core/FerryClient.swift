@@ -563,6 +563,20 @@ public final class FerryClient {
         return try decodeOrThrow(FleetPeersResponse.self, data: data, response: resp)
     }
 
+    public func syncFleetPeers(_ peers: [FleetPeerInfo]) async throws -> FleetPeersResponse {
+        let fp = try await ensureCertFP()
+        var req = URLRequest(url: try makeURL("/v2/fleet/peers"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(FleetPeersSyncRequest(peers: peers))
+        applyAuth(to: &req, method: "POST", path: "/v2/fleet/peers", serverCertFP: fp)
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode == 404 || http.statusCode == 405 {
+            return try await getFleetPeers()
+        }
+        return try decodeOrThrow(FleetPeersResponse.self, data: data, response: resp)
+    }
+
     public func submitFleetJoinRequest(
         requestID: String,
         myName: String,

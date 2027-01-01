@@ -3,7 +3,7 @@ use crate::{
     crypto::{FleetKey, Identity},
     expiry,
     model::{CachedPeer, Config, DEFAULT_PORT, Destination, PeerCache, Policy, platform_name},
-    protocol::InfoResponse,
+    protocol::{FleetPeerInfo, InfoResponse},
 };
 use anyhow::Result;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -506,6 +506,58 @@ pub async fn discover_peers(
             Some(existing) if existing.via <= peer.via => {}
             _ => {
                 by_device.insert(peer.device_id.clone(), peer);
+            }
+        }
+    }
+
+    let mut cache = PeerCache::read().unwrap_or_default();
+
+    // Bidirectional Fleet directory sync with verified online Fleet peers so every
+    // device in the Fleet shares its LAN + Tailscale endpoints and learns about all others.
+    if let Some(ref fk) = fleet_key {
+        let verified_addrs: Vec<SocketAddr> = by_device
+            .values()
+            .filter(|p| p.fleet_verified && p.online)
+            .map(|p| p.addr)
+            .collect();
+        if !verified_addrs.is_empty() {
+            let mut outgoing = Vec::new();
+            let self_eps: Vec<String> = local_ipv4_addrs()
+                .into_iter()
+                .map(|ip| format!("{ip}:{DEFAULT_PORT}"))
+                .collect();
+            if !self_eps.is_empty() {
+                outgoing.push(FleetPeerInfo {
+                    device_id: identity.device_id.clone(),
+                    name: cfg.name.clone(),
+                    platform: platform_name().to_owned(),
+                    endpoints: self_eps,
+                });
+            }
+            for cp in cache.peers.values() {
+                if cp.device_id == identity.device_id {
+                    continue;
+                }
+                outgoing.push(FleetPeerInfo {
+                    device_id: cp.device_id.clone(),
+                    name: cp.name.clone(),
+                    platform: cp.platform.clone(),
+                    endpoints: cp.addrs.iter().map(|a| a.to_string()).collect(),
+                });
+            }
+            if let Some(&hub_addr) = verified_addrs.first()
+                && let Ok(mut conn) = ClientConn::connect(
+                    hub_addr,
+                    identity.device_id.clone(),
+                    Some(fk.clone()),
+                    Duration::from_secs(2),
+                )
+                .await
+                && let Ok(resp) = conn.sync_fleet_peers(outgoing).await
+            {
+                let now = expiry::now().unwrap_or(0);
+                let _ = PeerCache::merge_fleet_peers(&identity.device_id, &resp.peers, now);
+                cache = PeerCache::read().unwrap_or_default();
             }
         }
     }
