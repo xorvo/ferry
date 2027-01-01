@@ -54,9 +54,9 @@ cat > "$OUT_APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.2.0</string>
+  <string>0.2.1</string>
   <key>CFBundleVersion</key>
-  <string>2</string>
+  <string>3</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>
@@ -67,8 +67,14 @@ cat > "$OUT_APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-# Ad-hoc sign so macOS UNUserNotificationCenter recognizes the app bundle cleanly.
-codesign --force --deep --sign - "$OUT_APP" >/dev/null 2>&1 || true
+# Prefer a real Apple Development certificate so macOS Notification Center remembers
+# authorization across rebuilds; fall back to ad-hoc signing if none is installed.
+SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n1 || true)"
+if [ -n "$SIGN_ID" ]; then
+  codesign --force --deep --sign "$SIGN_ID" "$OUT_APP" >/dev/null 2>&1 || codesign --force --deep --sign - "$OUT_APP" >/dev/null 2>&1 || true
+else
+  codesign --force --deep --sign - "$OUT_APP" >/dev/null 2>&1 || true
+fi
 
 if [ "${1:-}" = "--install" ]; then
   mkdir -p "$HOME/Applications"

@@ -17,9 +17,10 @@ Whenever you add a user-facing feature, protocol capability, receive policy, des
    - Fleet Key (`ferry://join?v=2&k=...`), 6-digit LAN PIN join (X25519 + HKDF-SHA256 + AES-256-GCM), and `Ask` mode (`Accept & Always Trust`).
    - mDNS `_ferry._tcp.local.` with `v=2`, `id`, `name`, `fleet`, `platform` (`macos` | `linux` | `ios` | `android`), `policy`, `inv=1`.
    - Streaming 1-pass SHA-256 transfers with constant O(1) memory (never load whole files into RAM).
-3. **Keep UI polish consistent**:
-   - Obsidian (`#080908`) + dark surface (`#131612`) + electric lime (`#C1FC4C`) visual language and the shared sculpted Ferry icon (`ios/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png`).
-   - Non-blocking bottom status feedback (never cover device cards or top controls; always auto-dismiss).
+3. **Keep UI polish consistent (follow the shared `xorvo-design` skill at `~/.agents/skills/xorvo-design/SKILL.md`):**
+   - Obsidian (`#080908` dark / `#FDFEFB` light) + electric lime (`#C1FC4C` dark / `#366408` light) visual language and the shared sculpted Ferry icon (`ios/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png`).
+   - macOS Menu Bar uses `NSStatusItem` + `NSPopover` (`400 × 486 pt`, anchored via `showBelowMenuItem`, never SwiftUI `MenuBarExtra(.window)`), continuous flat canvas, `21 pt` leading alignment, `5×5 pt` lime status squares, `2 pt` progress bars, and `QueueButtonStyle` press edge feedback.
+   - Non-blocking bottom status feedback on mobile (never cover device cards or top controls; always auto-dismiss).
    - Live sending and receiving progress with tabular digits (`%`, bytes, rolling wire speed).
 4. **Update and verify every affected platform before marking work done.**
 

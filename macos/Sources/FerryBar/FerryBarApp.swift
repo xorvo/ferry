@@ -1,14 +1,89 @@
 import AppKit
+import Combine
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import SwiftUI
 import UserNotifications
 
-/// Native macOS UserNotification bridge so clicking a Ferry received banner reveals
-/// the file in Finder (instead of osascript launching Script Editor).
+// MARK: - Xorvo / Cheers Design Tokens (Adaptive Dark / Light)
+
+private func adaptiveColor(_ light: Int, _ dark: Int) -> Color {
+    Color(
+        nsColor: NSColor(name: nil) { appearance in
+            let rgb = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+            return NSColor(
+                srgbRed: CGFloat(rgb >> 16) / 255,
+                green: CGFloat((rgb >> 8) & 255) / 255,
+                blue: CGFloat(rgb & 255) / 255,
+                alpha: 1
+            )
+        }
+    )
+}
+
+private enum Xorvo {
+    static let canvas = adaptiveColor(0xFDFEFB, 0x080908)
+    static let panel = adaptiveColor(0xF4F5F1, 0x121312)
+    static let pressed = adaptiveColor(0xE5F4CD, 0x26311B)
+    static let ink = adaptiveColor(0x171914, 0xFCFCF9)
+    static let readInk = adaptiveColor(0x484B43, 0xBBBDB8)
+    static let muted = adaptiveColor(0x676A61, 0xA5A7A3)
+    static let accent = adaptiveColor(0x366408, 0xC1FC4C)
+    static let onAccent = adaptiveColor(0xFFFFFF, 0x142000)
+    static let ember = adaptiveColor(0xAB5007, 0xFFB26C)
+    static let track = adaptiveColor(0xDEDFD8, 0x30332D)
+
+    static let width: CGFloat = 400
+    static let height: CGFloat = 486
+    static let inset: CGFloat = 21
+    static let marker: CGFloat = 5
+    static let pressEdge: CGFloat = 3
+    static let progressHeight: CGFloat = 2
+}
+
+// MARK: - Tightly-Anchored Menu Bar NSPopover (Cheers Pattern)
+
+private extension NSPopover {
+    func showBelowMenuItem(_ button: NSView) -> AnyCancellable? {
+        guard let anchor = button.window, let content = contentViewController else { return nil }
+        contentSize = content.view.fittingSize
+        show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+
+        // Re-anchor if the menu bar shifts so the arrow stays locked directly to the icon.
+        let center = NotificationCenter.default
+        return center.publisher(for: NSWindow.didMoveNotification, object: anchor)
+            .merge(with: center.publisher(for: NSWindow.didResizeNotification, object: anchor))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak button] _ in
+                guard let self, self.isShown, let button else { return }
+                self.positioningRect = button.bounds
+            }
+    }
+}
+
+// MARK: - Native macOS Notifications with Inline Approve/Decline & Finder Reveal
+
 final class FerryNotificationBridge: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
     static let shared = FerryNotificationBridge()
+
+    private enum Category {
+        static let join = "ferry.join"
+        static let offer = "ferry.offer"
+    }
+
+    private enum Action {
+        static let joinApprove = "ferry.join.approve"
+        static let joinDecline = "ferry.join.decline"
+        static let offerTrust = "ferry.offer.trust"
+        static let offerAccept = "ferry.offer.accept"
+        static let offerDecline = "ferry.offer.decline"
+    }
+
     private var configured = false
+    var onOpenPopover: (@MainActor () -> Void)?
+    var onRespondJoin: (@MainActor (String, Bool) -> Void)?
+    var onRespondOffer: (@MainActor (String, OfferDecision) -> Void)?
+    var onAuthStatusChanged: (@MainActor (UNAuthorizationStatus) -> Void)?
 
     private var canUseUserNotifications: Bool {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
@@ -19,53 +94,122 @@ final class FerryNotificationBridge: NSObject, UNUserNotificationCenterDelegate,
         configured = true
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+
+        let joinCategory = UNNotificationCategory(
+            identifier: Category.join,
+            actions: [
+                UNNotificationAction(identifier: Action.joinApprove, title: "Approve", options: []),
+                UNNotificationAction(identifier: Action.joinDecline, title: "Decline", options: [.destructive]),
+            ],
+            intentIdentifiers: [],
+            options: []
+        )
+        let offerCategory = UNNotificationCategory(
+            identifier: Category.offer,
+            actions: [
+                UNNotificationAction(identifier: Action.offerTrust, title: "Accept & Trust", options: []),
+                UNNotificationAction(identifier: Action.offerAccept, title: "Accept Once", options: []),
+                UNNotificationAction(identifier: Action.offerDecline, title: "Decline", options: [.destructive]),
+            ],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([joinCategory, offerCategory])
+
+        center.requestAuthorization(options: [.alert, .sound]) { [weak self] _, _ in
+            self?.refreshAuthStatus()
+        }
+    }
+
+    func refreshAuthStatus() {
+        guard canUseUserNotifications else { return }
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+            let status = settings.authorizationStatus
+            Task { @MainActor in
+                self?.onAuthStatusChanged?(status)
+            }
+        }
+    }
+
+    func openSystemNotificationSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     func postReceived(item: RecentReceived, inboxPath: String) {
-        guard canUseUserNotifications else { return }
-        let content = UNMutableNotificationContent()
+        let title: String
+        let body: String
         switch item.kind {
         case "text":
-            content.title = "Ferry · Text received"
-            content.body = "From \(item.senderName): \(item.title)"
+            title = "Ferry · Text received"
+            body = "From \(item.senderName): \(item.title)"
         case "folder":
-            content.title = "Ferry · Folder received"
-            content.body = "\(item.title) from \(item.senderName) → \(item.destination)"
+            title = "Ferry · Folder received"
+            body = "\(item.title) from \(item.senderName) → \(item.destination)"
         default:
-            content.title = "Ferry · Received"
-            content.body = "\(item.title) from \(item.senderName) → \(item.destination)"
+            title = "Ferry · Received"
+            body = "\(item.title) from \(item.senderName) → \(item.destination)"
         }
-        content.sound = .default
-        var info: [String: String] = ["inbox": inboxPath]
-        if let path = item.path {
-            info["path"] = path
-        }
-        content.userInfo = info
-        let req = UNNotificationRequest(identifier: "ferry-rx-\(item.id)", content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req)
+        var info: [String: String] = ["kind": "received", "inbox": inboxPath]
+        if let path = item.path { info["path"] = path }
+        deliver(id: "ferry-rx-\(item.id)", title: title, body: body, category: nil, userInfo: info, autoSurfaceOnDenied: false)
     }
 
     func postPendingOffer(_ offer: PendingOfferSummary) {
-        guard canUseUserNotifications else { return }
-        let content = UNMutableNotificationContent()
-        content.title = "Ferry · From \(offer.senderName)"
-        content.body = "\(offer.summary) — click Ferry in the menu bar to accept"
-        content.sound = .default
-        content.userInfo = ["kind": "pending_offer"]
-        let req = UNNotificationRequest(identifier: "ferry-offer-\(offer.transferID)", content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req)
+        deliver(
+            id: "ferry-offer-\(offer.transferID)",
+            title: "Ferry · From \(offer.senderName)",
+            body: "\(offer.summary) → \(offer.destination)",
+            category: Category.offer,
+            userInfo: ["kind": "pending_offer", "transfer_id": offer.transferID],
+            autoSurfaceOnDenied: true
+        )
     }
 
     func postPendingJoinRequest(_ join: PendingJoinSummary, fleetName: String) {
+        deliver(
+            id: "ferry-join-\(join.requestID)",
+            title: "Ferry Fleet · \(join.name)",
+            body: "Wants to join \"\(fleetName)\" · Code \(join.safetyCode)",
+            category: Category.join,
+            userInfo: ["kind": "pending_join", "request_id": join.requestID],
+            autoSurfaceOnDenied: true
+        )
+    }
+
+    private func deliver(
+        id: String,
+        title: String,
+        body: String,
+        category: String?,
+        userInfo: [String: String],
+        autoSurfaceOnDenied: Bool
+    ) {
         guard canUseUserNotifications else { return }
-        let content = UNMutableNotificationContent()
-        content.title = "Ferry Fleet · \(join.name)"
-        content.body = "Wants to join \"\(fleetName)\" (code \(join.safetyCode)) — click Ferry in the menu bar to approve"
-        content.sound = .default
-        content.userInfo = ["kind": "pending_join"]
-        let req = UNNotificationRequest(identifier: "ferry-join-\(join.requestID)", content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req)
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { [weak self] settings in
+            let status = settings.authorizationStatus
+            Task { @MainActor in self?.onAuthStatusChanged?(status) }
+
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = .default
+            content.userInfo = userInfo
+            if let category { content.categoryIdentifier = category }
+            let req = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+            center.add(req)
+
+            // If macOS notifications are currently blocked/unapproved for Ferry.app,
+            // surface the anchored menu bar popover immediately for interactive requests
+            // so the user never misses a Fleet join or Ask transfer!
+            if autoSurfaceOnDenied && status != .authorized && status != .provisional {
+                Task { @MainActor in
+                    self?.onOpenPopover?()
+                }
+            }
+        }
     }
 
     func userNotificationCenter(
@@ -73,7 +217,7 @@ final class FerryNotificationBridge: NSObject, UNUserNotificationCenterDelegate,
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler([.banner, .sound])
+        completionHandler([.banner, .sound, .list])
     }
 
     func userNotificationCenter(
@@ -82,17 +226,48 @@ final class FerryNotificationBridge: NSObject, UNUserNotificationCenterDelegate,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let info = response.notification.request.content.userInfo
-        DispatchQueue.main.async {
-            if let path = info["path"] as? String,
-               FileManager.default.fileExists(atPath: path) {
+        let actionID = response.actionIdentifier
+        Task { @MainActor in
+            if let reqID = info["request_id"] as? String {
+                switch actionID {
+                case Action.joinApprove:
+                    self.onRespondJoin?(reqID, true)
+                case Action.joinDecline:
+                    self.onRespondJoin?(reqID, false)
+                default:
+                    self.onOpenPopover?()
+                }
+            } else if let transferID = info["transfer_id"] as? String {
+                switch actionID {
+                case Action.offerTrust:
+                    self.onRespondOffer?(transferID, .acceptAndTrust)
+                case Action.offerAccept:
+                    self.onRespondOffer?(transferID, .accept)
+                case Action.offerDecline:
+                    self.onRespondOffer?(transferID, .decline)
+                default:
+                    self.onOpenPopover?()
+                }
+            } else if let path = info["path"] as? String,
+                      FileManager.default.fileExists(atPath: path) {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
             } else if let inbox = info["inbox"] as? String {
                 try? FileManager.default.createDirectory(atPath: inbox, withIntermediateDirectories: true)
                 NSWorkspace.shared.open(URL(fileURLWithPath: inbox))
+            } else {
+                self.onOpenPopover?()
             }
         }
         completionHandler()
     }
+}
+
+// MARK: - View Model
+
+enum FerryBarPage: Equatable {
+    case main
+    case pair
+    case settings
 }
 
 @MainActor
@@ -102,6 +277,11 @@ final class FerryBarModel: ObservableObject {
     @Published var lastError: String?
     @Published var activeInvite: InviteOpenedPayload?
     @Published var copiedToast: String?
+    @Published var page: FerryBarPage = .main
+    @Published var notificationAuthStatus: UNAuthorizationStatus = .notDetermined
+
+    var onStatusAppearanceChanged: (() -> Void)?
+    var onClosePopover: (() -> Void)?
 
     private let client = ControlClient()
     private var pollTask: Task<Void, Never>?
@@ -111,11 +291,26 @@ final class FerryBarModel: ObservableObject {
     private var seenPendingJoinIDs: Set<String> = []
 
     init() {
-        FerryNotificationBridge.shared.configure()
+        let bridge = FerryNotificationBridge.shared
+        bridge.onAuthStatusChanged = { [weak self] status in
+            self?.notificationAuthStatus = status
+        }
+        bridge.onRespondJoin = { [weak self] id, approve in
+            self?.respondJoinRequest(id, approve: approve)
+        }
+        bridge.onRespondOffer = { [weak self] id, decision in
+            self?.respondOffer(id, decision: decision)
+        }
+        bridge.configure()
+        bridge.refreshAuthStatus()
         startPolling()
     }
 
-    private func startPolling() {
+    var totalPendingCount: Int {
+        (snapshot?.pendingOffers.count ?? 0) + (snapshot?.pendingJoinRequests.count ?? 0)
+    }
+
+    func startPolling() {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -132,6 +327,18 @@ final class FerryBarModel: ObservableObject {
 
     func refresh() {
         Task { _ = await fetchState() }
+    }
+
+    func navigateBack() -> Bool {
+        guard page != .main else { return false }
+        if page == .pair { closeInvite() }
+        page = .main
+        return true
+    }
+
+    func openPairPage() {
+        page = .pair
+        openInvite(minutes: 5)
     }
 
     private func fetchState() async -> DaemonStateSnapshot? {
@@ -162,10 +369,12 @@ final class FerryBarModel: ObservableObject {
             } else if self.activeInvite != nil {
                 self.activeInvite = nil
             }
+            self.onStatusAppearanceChanged?()
             return snap
         case .failure(let error):
             self.isDaemonRunning = false
             self.lastError = error.localizedDescription
+            self.onStatusAppearanceChanged?()
             return nil
         }
     }
@@ -174,34 +383,26 @@ final class FerryBarModel: ObservableObject {
         if !hasSeededNotifications {
             hasSeededNotifications = true
             seenReceivedIDs = Set(snap.recentReceived.map(\.id))
-            seenPendingOfferIDs = Set(snap.pendingOffers.map(\.transferID))
-            seenPendingJoinIDs = Set(snap.pendingJoinRequests.map(\.requestID))
-            return
+        } else {
+            let newItems = snap.recentReceived.filter { !seenReceivedIDs.contains($0.id) }
+            for item in newItems.reversed() {
+                seenReceivedIDs.insert(item.id)
+                FerryNotificationBridge.shared.postReceived(item: item, inboxPath: snap.inboxPath)
+            }
         }
 
-        // Post native macOS notifications for newly received items (oldest first if batched)
-        let newItems = snap.recentReceived.filter { !seenReceivedIDs.contains($0.id) }
-        for item in newItems.reversed() {
-            seenReceivedIDs.insert(item.id)
-            FerryNotificationBridge.shared.postReceived(item: item, inboxPath: snap.inboxPath)
-        }
-
-        // Post native notifications for new Ask-mode offers
         for offer in snap.pendingOffers where !seenPendingOfferIDs.contains(offer.transferID) {
             seenPendingOfferIDs.insert(offer.transferID)
             FerryNotificationBridge.shared.postPendingOffer(offer)
         }
-        let activePending = Set(snap.pendingOffers.map(\.transferID))
-        seenPendingOfferIDs.formIntersection(activePending)
+        seenPendingOfferIDs.formIntersection(Set(snap.pendingOffers.map(\.transferID)))
 
-        // Post native notifications for new Fleet join requests
         let fleetName = snap.fleetName ?? "My Fleet"
         for join in snap.pendingJoinRequests where !seenPendingJoinIDs.contains(join.requestID) {
             seenPendingJoinIDs.insert(join.requestID)
             FerryNotificationBridge.shared.postPendingJoinRequest(join, fleetName: fleetName)
         }
-        let activeJoins = Set(snap.pendingJoinRequests.map(\.requestID))
-        seenPendingJoinIDs.formIntersection(activeJoins)
+        seenPendingJoinIDs.formIntersection(Set(snap.pendingJoinRequests.map(\.requestID)))
     }
 
     func setPolicy(_ policy: DaemonPolicy) {
@@ -329,417 +530,665 @@ final class FerryBarModel: ObservableObject {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(token, forType: .string)
         copiedToast = "Pair link copied"
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
             self.copiedToast = nil
         }
     }
 }
 
-@main
-struct FerryBarApp: App {
-    @StateObject private var model = FerryBarModel()
-    @Environment(\.openWindow) private var openWindow
+// MARK: - AppKit Menu Bar Controller (Zero-Gap NSPopover)
 
-    var body: some Scene {
-        MenuBarExtra {
-            MenuBarPopoverView(model: model) {
-                model.openInvite(minutes: 5)
-                openWindow(id: "pair")
-                NSApp.activate(ignoringOtherApps: true)
-            }
-            .frame(width: 340)
-        } label: {
-            let active = model.snapshot?.activeTransfers.first
-            let pendingCount = (model.snapshot?.pendingOffers.count ?? 0)
-                + (model.snapshot?.pendingJoinRequests.count ?? 0)
-            HStack(spacing: 4) {
-                if let active {
-                    Image(systemName: "arrow.down.circle.fill")
-                    if let speed = active.speedText {
-                        Text("\(active.percentInt)% · \(speed)")
-                            .font(.system(size: 12, weight: .medium).monospacedDigit())
-                    } else {
-                        Text("\(active.percentInt)%")
-                            .font(.system(size: 12, weight: .medium).monospacedDigit())
-                    }
-                } else {
-                    Image(systemName: pendingCount > 0 ? "tray.and.arrow.down.fill" : "paperplane.fill")
-                    if pendingCount > 0 {
-                        Text("\(pendingCount)")
-                            .monospacedDigit()
-                    }
+@MainActor
+final class FerryMenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let popover = NSPopover()
+    private let model = FerryBarModel()
+    private var keyMonitor: Any?
+    private var anchorObservation: AnyCancellable?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let button = statusItem.button
+        button?.target = self
+        button?.action = #selector(toggle)
+        button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        button?.imagePosition = .imageLeading
+
+        popover.behavior = .transient
+        popover.delegate = self
+        popover.contentViewController = NSHostingController(rootView: FerryPopoverRoot(model: model))
+
+        model.onStatusAppearanceChanged = { [weak self] in
+            self?.refreshStatusButton()
+        }
+        model.onClosePopover = { [weak self] in
+            self?.popover.performClose(nil)
+        }
+        FerryNotificationBridge.shared.onOpenPopover = { [weak self] in
+            self?.presentPopover(page: .main)
+        }
+
+        refreshStatusButton()
+    }
+
+    private func refreshStatusButton() {
+        guard let button = statusItem.button else { return }
+        if let active = model.snapshot?.activeTransfers.first {
+            button.image = NSImage(systemSymbolName: "arrow.down.circle.fill", accessibilityDescription: "Ferry receiving")
+            let text = active.speedText.map { " \(active.percentInt)% · \($0)" } ?? " \(active.percentInt)%"
+            button.attributedTitle = NSAttributedString(
+                string: text,
+                attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+                ]
+            )
+            button.toolTip = "Ferry receiving \(active.currentFile) (\(active.percentInt)%)"
+        } else if model.totalPendingCount > 0 {
+            button.image = NSImage(systemSymbolName: "tray.and.arrow.down.fill", accessibilityDescription: "Ferry pending")
+            button.attributedTitle = NSAttributedString(
+                string: " \(model.totalPendingCount)",
+                attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
+                ]
+            )
+            button.toolTip = "Ferry · \(model.totalPendingCount) awaiting approval"
+        } else {
+            button.image = NSImage(systemSymbolName: "paperplane.fill", accessibilityDescription: "Ferry")
+            button.title = ""
+            let fleet = model.snapshot?.fleetName ?? "Ferry"
+            button.toolTip = model.isDaemonRunning ? "Ferry · \(fleet)" : "Ferry (daemon stopped)"
+        }
+    }
+
+    private func presentPopover(page: FerryBarPage? = nil) {
+        guard let button = statusItem.button else { return }
+        if let page {
+            if page == .pair { model.openPairPage() } else { model.page = page }
+        }
+        FerryNotificationBridge.shared.refreshAuthStatus()
+        model.refresh()
+        NSApp.activate(ignoringOtherApps: true)
+        if !popover.isShown {
+            anchorObservation = popover.showBelowMenuItem(button)
+            guard popover.isShown else { return }
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, self.popover.isShown else { return event }
+                if event.keyCode == 53 { // Escape
+                    if self.model.navigateBack() { return nil }
+                    self.popover.performClose(nil)
+                    return nil
                 }
+                return event
             }
         }
-        .menuBarExtraStyle(.window)
+        popover.contentViewController?.view.window?.makeKey()
+    }
 
-        Window("Pair Device with Ferry", id: "pair") {
-            PairDeviceWindow(model: model)
+    func popoverDidClose(_ notification: Notification) {
+        anchorObservation = nil
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
         }
-        .windowResizability(.contentSize)
-        .defaultPosition(.center)
+        if model.page == .pair {
+            model.closeInvite()
+        }
+        model.page = .main
+    }
+
+    @objc private func toggle() {
+        if NSApp.currentEvent?.type == .rightMouseUp {
+            let menu = NSMenu()
+            let entries: [(String, Selector)] = [
+                ("Open Ferry", #selector(openMain)),
+                ("Pair Device (QR & PIN)…", #selector(openPair)),
+                ("Open Inbox", #selector(openInbox)),
+                ("Settings…", #selector(openSettings)),
+                ("Quit Ferry", #selector(quitApp)),
+            ]
+            for (title, sel) in entries {
+                if title == "Quit Ferry" { menu.addItem(.separator()) }
+                let item = menu.addItem(withTitle: title, action: sel, keyEquivalent: "")
+                item.target = self
+            }
+            statusItem.menu = menu
+            statusItem.button?.performClick(nil)
+            statusItem.menu = nil
+        } else if popover.isShown {
+            popover.performClose(nil)
+        } else {
+            presentPopover()
+        }
+    }
+
+    @objc private func openMain() { presentPopover(page: .main) }
+    @objc private func openPair() { presentPopover(page: .pair) }
+    @objc private func openSettings() { presentPopover(page: .settings) }
+    @objc private func openInbox() { model.openInbox() }
+    @objc private func quitApp() { NSApp.terminate(nil) }
+}
+
+@main
+enum FerryBarMain {
+    static func main() {
+        let app = NSApplication.shared
+        let controller = FerryMenuController()
+        app.setActivationPolicy(.accessory)
+        app.delegate = controller
+        withExtendedLifetime(controller) {
+            app.run()
+        }
     }
 }
 
-private struct MenuBarPopoverView: View {
+// MARK: - Queue Press Button Style (Cheers Language)
+
+private struct XorvoRowButtonStyle: ButtonStyle {
+    var selected = false
+    @State private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                configuration.isPressed || selected
+                    ? Xorvo.pressed
+                    : hovered ? Xorvo.ink.opacity(0.05) : Color.clear
+            )
+            .overlay(alignment: .leading) {
+                if configuration.isPressed || selected {
+                    Rectangle()
+                        .fill(Xorvo.accent)
+                        .frame(width: Xorvo.pressEdge)
+                }
+            }
+            .onHover { hovered = $0 }
+    }
+}
+
+// MARK: - Popover Views (400 × 486 pt Continuous Canvas)
+
+private struct FerryPopoverRoot: View {
     @ObservedObject var model: FerryBarModel
-    let onOpenPairWindow: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // Header
-            HStack(spacing: 10) {
-                Circle()
-                    .fill(model.isDaemonRunning ? Color.green : Color.red)
-                    .frame(width: 9, height: 9)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(model.snapshot?.name ?? "Ferry")
-                        .font(.headline)
-                    if let snap = model.snapshot {
-                        let ip = snap.localIPs.first ?? "port \(snap.port)"
-                        Text("Listening · \(ip):\(snap.port)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("Daemon not running")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Spacer()
-                if !model.isDaemonRunning {
-                    Button("Start") { model.startDaemon() }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                }
-            }
-
-            if let snap = model.snapshot {
-                // Live incoming transfers
-                if !snap.activeTransfers.isEmpty {
-                    Divider()
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("RECEIVING")
-                            .font(.caption2.bold())
-                            .foregroundStyle(.secondary)
-                        ForEach(snap.activeTransfers) { transfer in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Text("From \(transfer.senderName)")
-                                        .font(.subheadline.weight(.semibold))
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text("\(transfer.percentInt)%")
-                                        .font(.caption.weight(.bold).monospacedDigit())
-                                        .foregroundStyle(.tint)
-                                }
-                                Text(transfer.totalItems > 1
-                                     ? "\(transfer.currentFile) (\(transfer.itemIndex + 1)/\(transfer.totalItems))"
-                                     : transfer.currentFile)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                ProgressView(value: transfer.fraction)
-                                    .progressViewStyle(.linear)
-                                HStack {
-                                    Text("\(formatBytes(transfer.bytesReceived)) / \(formatBytes(transfer.totalBytes))")
-                                        .monospacedDigit()
-                                    Spacer()
-                                    if let speed = transfer.speedText {
-                                        Text(speed)
-                                            .monospacedDigit()
-                                    }
-                                }
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            }
-                            .padding(10)
-                            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
-                        }
-                    }
-                }
-
-                // Pending Fleet join requests
-                if !snap.pendingJoinRequests.isEmpty {
-                    Divider()
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("FLEET JOIN REQUEST")
-                            .font(.caption2.bold())
-                            .foregroundStyle(.secondary)
-                        ForEach(snap.pendingJoinRequests) { req in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Text(req.name)
-                                        .font(.subheadline.weight(.semibold))
-                                    Spacer()
-                                    Text("Code \(req.safetyCode)")
-                                        .font(.caption.bold().monospaced())
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(.tint.opacity(0.18), in: Capsule())
-                                }
-                                Text("\(req.platform.capitalized) wants to join \"\(snap.fleetName ?? "My Fleet")\"")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                HStack(spacing: 8) {
-                                    Button("Approve") {
-                                        model.respondJoinRequest(req.requestID, approve: true)
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
-
-                                    Spacer()
-
-                                    Button("Decline") {
-                                        model.respondJoinRequest(req.requestID, approve: false)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .foregroundStyle(.red)
-                                    .font(.caption.weight(.medium))
-                                }
-                            }
-                            .padding(10)
-                            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
-                        }
-                    }
-                }
-
-                // Pending incoming transfers (Ask mode)
-                if !snap.pendingOffers.isEmpty {
-                    Divider()
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("INCOMING")
-                            .font(.caption2.bold())
-                            .foregroundStyle(.secondary)
-                        ForEach(snap.pendingOffers) { offer in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Text(offer.senderName)
-                                        .font(.subheadline.weight(.semibold))
-                                    Spacer()
-                                    Text("→ \(offer.destination)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Text(offer.summary)
-                                    .font(.caption)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(2)
-                                HStack(spacing: 6) {
-                                    Button("Accept & Trust") {
-                                        model.respondOffer(offer.transferID, decision: .acceptAndTrust)
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
-
-                                    Button("Accept") {
-                                        model.respondOffer(offer.transferID, decision: .accept)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-
-                                    Spacer()
-
-                                    Button("Decline") {
-                                        model.respondOffer(offer.transferID, decision: .decline)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .foregroundStyle(.red)
-                                    .font(.caption.weight(.medium))
-                                }
-                            }
-                            .padding(10)
-                            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
-                        }
-                    }
-                }
-
-                Divider()
-
-                // Fleet configuration
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(snap.fleetID != nil ? "Fleet · \(snap.fleetName ?? "My Fleet")" : "Fleet")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        if snap.fleetID == nil {
-                            Button("Create Fleet") {
-                                model.updateFleetConfig(
-                                    fleetName: "\(snap.name)'s Fleet",
-                                    fleetVisible: true,
-                                    canApproveJoins: true,
-                                    createIfMissing: true
-                                )
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.mini)
-                        }
-                    }
-                    if snap.fleetID != nil {
-                        Toggle("Visible on LAN (allow join requests)", isOn: Binding(
-                            get: { snap.fleetVisible },
-                            set: { model.updateFleetConfig(fleetVisible: $0) }
-                        ))
-                        .toggleStyle(.switch)
-                        .controlSize(.mini)
-                        .font(.caption)
-
-                        Toggle("This Mac can approve joins", isOn: Binding(
-                            get: { snap.canApproveJoins },
-                            set: { model.updateFleetConfig(canApproveJoins: $0) }
-                        ))
-                        .toggleStyle(.switch)
-                        .controlSize(.mini)
-                        .font(.caption)
-                    }
-                }
-
-                Divider()
-
-                // Receive Policy
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Receive Policy")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Picker("Policy", selection: Binding(
-                        get: { snap.policy },
-                        set: { model.setPolicy($0) }
-                    )) {
-                        ForEach(DaemonPolicy.allCases) { p in
-                            Text(p.label).tag(p)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    Text(policyDescription(snap.policy))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                // Quick actions
+        VStack(spacing: 0) {
+            if model.notificationAuthStatus == .denied {
                 HStack(spacing: 8) {
-                    Button {
-                        onOpenPairWindow()
-                    } label: {
-                        Label("Pair Device (QR & PIN)", systemImage: "qrcode")
-                            .frame(maxWidth: .infinity)
+                    Image(systemName: "bell.slash")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Xorvo.ember)
+                    Text("Notifications are disabled for Ferry")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Xorvo.ink)
+                    Spacer()
+                    Button("Enable") {
+                        FerryNotificationBridge.shared.openSystemNotificationSettings()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.regular)
-
-                    Button {
-                        model.openInbox()
-                    } label: {
-                        Label("Inbox", systemImage: "folder")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Xorvo.accent)
                 }
+                .padding(.horizontal, Xorvo.inset)
+                .padding(.vertical, 9)
+                .background(Xorvo.ember.opacity(0.14))
+            }
 
-                // Recent received
-                if !snap.recentReceived.isEmpty {
+            switch model.page {
+            case .main:
+                FerryMainQueueView(model: model)
+            case .pair:
+                VStack(spacing: 0) {
+                    backHeader("Pair Device")
                     Divider()
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Recent Received")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        ForEach(snap.recentReceived.prefix(5)) { item in
-                            Button {
-                                if let path = item.path {
-                                    model.revealInFinder(path)
-                                } else {
-                                    model.openInbox()
-                                }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: iconFor(item.kind))
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 16)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(item.title)
-                                            .font(.caption.weight(.medium))
-                                            .lineLimit(1)
-                                        Text("From \(item.senderName) · \(formatBytes(item.size))")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    if item.path != nil {
-                                        Image(systemName: "arrow.up.forward.square")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
+                    FerryPairInlineView(model: model)
                 }
-            } else if let err = model.lastError {
-                Text(err)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-
-            Divider()
-
-            HStack {
-                if let fid = model.snapshot?.fleetID {
-                    Text("Paired · \(fid.prefix(8))")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("Not paired yet")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+            case .settings:
+                VStack(spacing: 0) {
+                    backHeader("Settings")
+                    Divider()
+                    FerrySettingsInlineView(model: model)
                 }
-                Spacer()
-                Button("Quit") {
-                    NSApp.terminate(nil)
-                }
-                .buttonStyle(.plain)
-                .font(.caption)
-                .foregroundStyle(.secondary)
             }
         }
-        .padding(14)
+        .frame(width: Xorvo.width, height: Xorvo.height)
+        .background(Xorvo.canvas)
+        .tint(Xorvo.accent)
     }
 
-    private func policyDescription(_ p: DaemonPolicy) -> String {
-        switch p {
-        case .ask: return "My Devices auto-accept. Other nearby devices ask first."
-        case .fleetOnly: return "Only paired devices can send to this Mac."
-        case .open: return "Any Ferry device on LAN or Tailscale can send."
+    private func backHeader(_ title: String) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                _ = model.navigateBack()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(Xorvo.readInk)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Text(title)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Xorvo.ink)
+            Spacer()
         }
-    }
-
-    private func iconFor(_ kind: String) -> String {
-        switch kind {
-        case "folder": return "folder.fill"
-        case "text": return "text.quote"
-        default: return "doc.fill"
-        }
-    }
-
-    private func formatBytes(_ n: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
+        .padding(.horizontal, 15)
+        .frame(height: 54)
     }
 }
 
-private struct PairDeviceWindow: View {
+private struct FerryMainQueueView: View {
+    @ObservedObject var model: FerryBarModel
+
+    private var headingTitle: String {
+        guard model.isDaemonRunning, let snap = model.snapshot else { return "Offline" }
+        return snap.fleetName ?? snap.name
+    }
+
+    private var headingCount: Int {
+        guard let snap = model.snapshot else { return 0 }
+        let pending = snap.pendingJoinRequests.count + snap.pendingOffers.count
+        return pending > 0 ? pending : snap.recentReceived.count
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            if !model.isDaemonRunning {
+                offlineBody
+            } else if let snap = model.snapshot {
+                let isEmpty = snap.pendingJoinRequests.isEmpty
+                    && snap.pendingOffers.isEmpty
+                    && snap.activeTransfers.isEmpty
+                    && snap.recentReceived.isEmpty
+                if isEmpty {
+                    emptyBody(snap)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(snap.pendingJoinRequests) { req in
+                                joinRequestRow(req, fleetName: snap.fleetName ?? "My Fleet")
+                            }
+                            ForEach(snap.pendingOffers) { offer in
+                                pendingOfferRow(offer)
+                            }
+                            ForEach(snap.activeTransfers) { transfer in
+                                activeTransferRow(transfer)
+                            }
+                            ForEach(snap.recentReceived.prefix(15)) { item in
+                                receivedRow(item)
+                            }
+                        }
+                        .padding(.bottom, 8)
+                    }
+                }
+            }
+            Divider()
+            footer
+        }
+    }
+
+    private var header: some View {
+        HStack(alignment: .bottom, spacing: 6) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("FERRY")
+                    .font(.system(size: 10, weight: .semibold))
+                    .tracking(2)
+                    .foregroundStyle(Xorvo.muted)
+                    .frame(height: 15)
+                HStack(spacing: 7) {
+                    Text(headingTitle)
+                        .font(.system(size: 35, weight: .light))
+                        .tracking(-1.4)
+                        .foregroundStyle(Xorvo.ink)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if headingCount > 0 {
+                        Text("\(headingCount)")
+                            .font(.system(size: 16, weight: .medium).monospacedDigit())
+                            .foregroundStyle(Xorvo.accent)
+                            .baselineOffset(15)
+                            .fixedSize()
+                    }
+                }
+                .frame(height: 42)
+            }
+            Spacer(minLength: 4)
+            headerIcon("qrcode", "Pair Device (QR & PIN)") {
+                model.openPairPage()
+            }
+            headerIcon("folder", "Open Inbox") {
+                model.openInbox()
+            }
+            Menu {
+                Button("Pair Device (QR & PIN)…") { model.openPairPage() }
+                Button("Open Inbox") { model.openInbox() }
+                Divider()
+                Button("Settings…") { model.page = .settings }
+                Divider()
+                Button("Quit Ferry") { NSApp.terminate(nil) }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16))
+                    .foregroundStyle(Xorvo.readInk)
+                    .frame(width: 28, height: 28)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Ferry options")
+        }
+        .padding(.leading, Xorvo.inset)
+        .padding(.trailing, 16)
+        .padding(.top, 18)
+        .padding(.bottom, 8)
+    }
+
+    private func headerIcon(_ symbol: String, _ tip: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 16, weight: .regular))
+                .foregroundStyle(Xorvo.readInk)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(tip)
+    }
+
+    private func joinRequestRow(_ req: PendingJoinSummary, fleetName: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("Fleet Join")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Xorvo.accent)
+                Text("· \(req.platform.capitalized)")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Xorvo.muted)
+                Spacer()
+                Text("Code \(req.safetyCode)")
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Xorvo.accent)
+            }
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(Xorvo.accent)
+                    .frame(width: Xorvo.marker, height: Xorvo.marker)
+                    .offset(x: -11)
+            }
+
+            Text("\(req.name) wants to join \"\(fleetName)\"")
+                .font(.system(size: 17))
+                .tracking(-0.35)
+                .foregroundStyle(Xorvo.ink)
+                .lineLimit(2)
+
+            HStack(spacing: 12) {
+                Button {
+                    model.respondJoinRequest(req.requestID, approve: true)
+                } label: {
+                    Text("Approve")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Xorvo.onAccent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(Xorvo.accent, in: RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+
+                Button("Decline") {
+                    model.respondJoinRequest(req.requestID, approve: false)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Xorvo.muted)
+
+                Spacer()
+            }
+            .padding(.top, 2)
+        }
+        .padding(.horizontal, Xorvo.inset)
+        .padding(.vertical, 12)
+    }
+
+    private func pendingOfferRow(_ offer: PendingOfferSummary) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(offer.senderName)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Xorvo.accent)
+                Text("· → \(offer.destination)")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Xorvo.muted)
+                Spacer()
+                Text(formatBytes(offer.totalBytes))
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(Xorvo.muted)
+            }
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(Xorvo.accent)
+                    .frame(width: Xorvo.marker, height: Xorvo.marker)
+                    .offset(x: -11)
+            }
+
+            Text(offer.summary)
+                .font(.system(size: 17))
+                .tracking(-0.35)
+                .foregroundStyle(Xorvo.ink)
+                .lineLimit(2)
+
+            HStack(spacing: 10) {
+                Button {
+                    model.respondOffer(offer.transferID, decision: .acceptAndTrust)
+                } label: {
+                    Text("Accept & Trust")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Xorvo.onAccent)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(Xorvo.accent, in: RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    model.respondOffer(offer.transferID, decision: .accept)
+                } label: {
+                    Text("Accept Once")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Xorvo.ink)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Xorvo.track, in: RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+
+                Button("Decline") {
+                    model.respondOffer(offer.transferID, decision: .decline)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Xorvo.muted)
+
+                Spacer()
+            }
+            .padding(.top, 2)
+        }
+        .padding(.horizontal, Xorvo.inset)
+        .padding(.vertical, 12)
+    }
+
+    private func activeTransferRow(_ transfer: ActiveTransferProgress) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text("Receiving")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Xorvo.accent)
+                Text("· \(transfer.senderName)")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Xorvo.muted)
+                Spacer()
+                if let speed = transfer.speedText {
+                    Text(speed)
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(Xorvo.muted)
+                }
+            }
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(Xorvo.accent)
+                    .frame(width: Xorvo.marker, height: Xorvo.marker)
+                    .offset(x: -11)
+            }
+
+            HStack(spacing: 6) {
+                Text(transfer.totalItems > 1
+                     ? "\(transfer.currentFile) (\(transfer.itemIndex + 1)/\(transfer.totalItems))"
+                     : transfer.currentFile)
+                    .font(.system(size: 17))
+                    .tracking(-0.35)
+                    .foregroundStyle(Xorvo.ink)
+                    .lineLimit(1)
+                Spacer()
+                Text("\(transfer.percentInt)%")
+                    .font(.system(size: 14, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Xorvo.readInk)
+            }
+
+            // Razor-thin 2 pt Xorvo progress bar
+            Rectangle()
+                .fill(Xorvo.track)
+                .overlay(alignment: .leading) {
+                    GeometryReader { proxy in
+                        Rectangle()
+                            .fill(Xorvo.accent)
+                            .frame(width: proxy.size.width * CGFloat(transfer.fraction))
+                    }
+                }
+                .frame(height: Xorvo.progressHeight)
+                .padding(.top, 5)
+        }
+        .padding(.horizontal, Xorvo.inset)
+        .padding(.vertical, 12)
+    }
+
+    private func receivedRow(_ item: RecentReceived) -> some View {
+        Button {
+            if let path = item.path {
+                model.revealInFinder(path)
+            } else {
+                model.openInbox()
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(item.senderName)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Xorvo.muted)
+                    Text("· \(formatBytes(item.size))")
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(Xorvo.muted)
+                    Spacer()
+                    Text(relativeAge(item.timestamp))
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(Xorvo.muted)
+                }
+                HStack(spacing: 5) {
+                    Text(item.title)
+                        .font(.system(size: 17))
+                        .tracking(-0.35)
+                        .foregroundStyle(Xorvo.readInk)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    if item.path != nil {
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Xorvo.muted)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(.horizontal, Xorvo.inset)
+            .padding(.vertical, 11)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(XorvoRowButtonStyle())
+    }
+
+    private func emptyBody(_ snap: DaemonStateSnapshot) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: "paperplane")
+                .font(.system(size: 28, weight: .light))
+                .foregroundStyle(Xorvo.accent)
+            Text("Ready to receive")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(Xorvo.ink)
+            let ip = snap.localIPs.first ?? "port \(snap.port)"
+            Text("Listening on \(ip):\(snap.port) · \(snap.policy.label)")
+                .font(.system(size: 12))
+                .foregroundStyle(Xorvo.muted)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var offlineBody: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "bolt.slash")
+                .font(.system(size: 28, weight: .light))
+                .foregroundStyle(Xorvo.ember)
+            Text("Ferry daemon is stopped")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(Xorvo.ink)
+            Button {
+                model.startDaemon()
+            } label: {
+                Text("Start Daemon")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Xorvo.onAccent)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 7)
+                    .background(Xorvo.accent, in: RoundedRectangle(cornerRadius: 7))
+            }
+            .buttonStyle(.plain)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var footer: some View {
+        HStack(spacing: 14) {
+            HStack(spacing: 6) {
+                Rectangle()
+                    .fill(model.isDaemonRunning ? Xorvo.accent : Xorvo.ember)
+                    .frame(width: 6, height: 6)
+                if let snap = model.snapshot {
+                    Text("\(snap.policy.label) · \(snap.localIPs.first ?? ":\(snap.port)")")
+                        .lineLimit(1)
+                } else {
+                    Text("Stopped")
+                }
+            }
+            Spacer()
+            Button("Pair") { model.openPairPage() }
+            Button("Settings") { model.page = .settings }
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 12))
+        .foregroundStyle(Xorvo.readInk)
+        .padding(.horizontal, Xorvo.inset)
+        .frame(height: 49)
+    }
+}
+
+private struct FerryPairInlineView: View {
     @ObservedObject var model: FerryBarModel
 
     var body: some View {
         VStack(spacing: 16) {
-            Text("Pair a Device")
-                .font(.title2.bold())
-            Text("Open Ferry on your iPhone, tap Devices → Scan QR Code (or enter the 6-digit PIN). Once paired, your devices auto-accept transfers.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            Text("Scan from iPhone or Android, or enter the 6-digit PIN.")
+                .font(.system(size: 12))
+                .foregroundStyle(Xorvo.muted)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 300)
+                .padding(.horizontal, 28)
 
             if let token = model.activeInvite?.fleetToken ?? model.snapshot?.fleetToken,
                let qr = renderQR(token) {
@@ -747,53 +1196,55 @@ private struct PairDeviceWindow: View {
                     .interpolation(.none)
                     .resizable()
                     .scaledToFit()
-                    .frame(width: 210, height: 210)
+                    .frame(width: 196, height: 196)
                     .padding(12)
-                    .background(.white, in: RoundedRectangle(cornerRadius: 14))
+                    .background(.white, in: RoundedRectangle(cornerRadius: 12))
             } else {
-                ProgressView("Preparing QR code…")
-                    .frame(width: 210, height: 210)
+                ProgressView()
+                    .frame(width: 196, height: 196)
             }
 
             if let inv = model.activeInvite {
-                VStack(spacing: 4) {
+                VStack(spacing: 3) {
                     Text("6-DIGIT LAN PIN")
-                        .font(.caption2.bold())
-                        .foregroundStyle(.secondary)
-                    Text("\(inv.pin.prefix(3))-\(inv.pin.suffix(3))")
-                        .font(.system(size: 32, weight: .bold, design: .monospaced))
+                        .font(.system(size: 10, weight: .semibold))
+                        .tracking(1.6)
+                        .foregroundStyle(Xorvo.muted)
+                    Text("\(inv.pin.prefix(3))  \(inv.pin.suffix(3))")
+                        .font(.system(size: 30, weight: .bold, design: .monospaced))
+                        .foregroundStyle(Xorvo.accent)
                 }
             }
 
             HStack(spacing: 10) {
                 if let token = model.activeInvite?.fleetToken ?? model.snapshot?.fleetToken {
-                    Button("Copy Pair Link") {
+                    Button {
                         model.copyPairLink(token)
+                    } label: {
+                        Text(model.copiedToast ?? "Copy Pair Link")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Xorvo.onAccent)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(Xorvo.accent, in: RoundedRectangle(cornerRadius: 7))
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.plain)
                 }
-                Button("Refresh PIN") {
+                Button {
                     model.openInvite(minutes: 5)
+                } label: {
+                    Text("Refresh PIN")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Xorvo.ink)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Xorvo.track, in: RoundedRectangle(cornerRadius: 7))
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.plain)
             }
-
-            if let msg = model.copiedToast {
-                Text(msg)
-                    .font(.caption)
-                    .foregroundStyle(.green)
-            }
+            Spacer(minLength: 8)
         }
-        .padding(24)
-        .frame(width: 360)
-        .onAppear {
-            if model.activeInvite == nil {
-                model.openInvite(minutes: 5)
-            }
-        }
-        .onDisappear {
-            model.closeInvite()
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func renderQR(_ text: String) -> NSImage? {
@@ -804,6 +1255,173 @@ private struct PairDeviceWindow: View {
         guard let output = filter.outputImage else { return nil }
         let scaled = output.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
         guard let cg = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
-        return NSImage(cgImage: cg, size: NSSize(width: 210, height: 210))
+        return NSImage(cgImage: cg, size: NSSize(width: 196, height: 196))
     }
+}
+
+private struct FerrySettingsInlineView: View {
+    @ObservedObject var model: FerryBarModel
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                if let snap = model.snapshot {
+                    // Fleet settings
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("FLEET")
+                            .font(.system(size: 10, weight: .semibold))
+                            .tracking(1.6)
+                            .foregroundStyle(Xorvo.muted)
+                        if snap.fleetID != nil {
+                            HStack {
+                                Text(snap.fleetName ?? "My Fleet")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(Xorvo.ink)
+                                Spacer()
+                                if let fid = snap.fleetID {
+                                    Text(String(fid.prefix(8)))
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle(Xorvo.muted)
+                                }
+                            }
+                            Toggle("Visible on LAN & Tailscale (allow join requests)", isOn: Binding(
+                                get: { snap.fleetVisible },
+                                set: { model.updateFleetConfig(fleetVisible: $0) }
+                            ))
+                            .toggleStyle(.switch)
+                            .font(.system(size: 13))
+                            .foregroundStyle(Xorvo.readInk)
+
+                            Toggle("This Mac can approve join requests", isOn: Binding(
+                                get: { snap.canApproveJoins },
+                                set: { model.updateFleetConfig(canApproveJoins: $0) }
+                            ))
+                            .toggleStyle(.switch)
+                            .font(.system(size: 13))
+                            .foregroundStyle(Xorvo.readInk)
+                        } else {
+                            Button {
+                                model.updateFleetConfig(
+                                    fleetName: "\(snap.name)'s Fleet",
+                                    fleetVisible: true,
+                                    canApproveJoins: true,
+                                    createIfMissing: true
+                                )
+                            } label: {
+                                Text("Create Fleet")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(Xorvo.onAccent)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 7)
+                                    .background(Xorvo.accent, in: RoundedRectangle(cornerRadius: 7))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    Divider()
+
+                    // Receive Policy
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("RECEIVE POLICY")
+                            .font(.system(size: 10, weight: .semibold))
+                            .tracking(1.6)
+                            .foregroundStyle(Xorvo.muted)
+                        Picker("Policy", selection: Binding(
+                            get: { snap.policy },
+                            set: { model.setPolicy($0) }
+                        )) {
+                            ForEach(DaemonPolicy.allCases) { p in
+                                Text(p.label).tag(p)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        Text(policyDescription(snap.policy))
+                            .font(.system(size: 12))
+                            .foregroundStyle(Xorvo.muted)
+                    }
+
+                    Divider()
+
+                    // Notifications
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("NOTIFICATIONS")
+                            .font(.system(size: 10, weight: .semibold))
+                            .tracking(1.6)
+                            .foregroundStyle(Xorvo.muted)
+                        HStack {
+                            Text(authLabel(model.notificationAuthStatus))
+                                .font(.system(size: 13))
+                                .foregroundStyle(model.notificationAuthStatus == .authorized ? Xorvo.accent : Xorvo.ember)
+                            Spacer()
+                            Button("System Settings…") {
+                                FerryNotificationBridge.shared.openSystemNotificationSettings()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Xorvo.readInk)
+                        }
+                    }
+
+                    Divider()
+
+                    // Network
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("ENDPOINTS")
+                            .font(.system(size: 10, weight: .semibold))
+                            .tracking(1.6)
+                            .foregroundStyle(Xorvo.muted)
+                        ForEach(snap.localIPs, id: \.self) { ip in
+                            Text("\(ip):\(snap.port)")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(Xorvo.readInk)
+                        }
+                    }
+                }
+
+                Divider()
+
+                HStack {
+                    Button("Quit Ferry") {
+                        NSApp.terminate(nil)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Xorvo.ember)
+                    Spacer()
+                }
+            }
+            .padding(Xorvo.inset)
+        }
+    }
+
+    private func policyDescription(_ p: DaemonPolicy) -> String {
+        switch p {
+        case .ask: return "Your Fleet auto-accepts. Other nearby devices ask first."
+        case .fleetOnly: return "Only Fleet devices can send to this Mac."
+        case .open: return "Any Ferry device on LAN or Tailscale can send."
+        }
+    }
+
+    private func authLabel(_ st: UNAuthorizationStatus) -> String {
+        switch st {
+        case .authorized: return "Enabled (native banners + inline actions)"
+        case .provisional: return "Provisional"
+        case .denied: return "Disabled in System Settings"
+        default: return "Not yet authorized"
+        }
+    }
+}
+
+private func formatBytes(_ n: UInt64) -> String {
+    ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
+}
+
+private func relativeAge(_ unixSec: UInt64) -> String {
+    let diff = max(0, Int(Date().timeIntervalSince1970) - Int(unixSec))
+    if diff < 60 { return "now" }
+    if diff < 3600 { return "\(diff / 60)m" }
+    if diff < 86400 { return "\(diff / 3600)h" }
+    return "\(diff / 86400)d"
 }
