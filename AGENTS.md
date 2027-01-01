@@ -27,6 +27,19 @@ Apply these rules to user-facing features, protocol changes, receive policies, d
    - Live sending and receiving progress with tabular digits (`%`, bytes, rolling wire speed).
 4. **Update and verify every affected platform before marking work done.**
 
+## Release-by-Default Rule (Mandatory)
+
+**Always release after shipping user-facing changes unless the user explicitly says not to release yet.** The maintainer develops across multiple machines and phones; leaving changes uncommitted or unreleased causes duplicate work and stale devices.
+
+When finishing any user-facing change, bug fix, or UI/protocol improvement:
+1. **Bump versions in lockstep** across `Cargo.toml` (+ `Cargo.lock`), `macos/build-app.sh` (`CFBundleShortVersionString` & `CFBundleVersion`), `ios/project.yml` (`MARKETING_VERSION`, then regenerate with `xcodegen generate`), and `android/app/build.gradle.kts` + `android/build-release.sh` (`VERSION_NAME` & incremented `VERSION_CODE`).
+2. **Commit and push `main` to `origin`** (never leave finished work stranded on one dev machine).
+3. **Ship every affected platform immediately:**
+   - **macOS (local machine):** `cargo build --release --locked && ./install.sh`, `./macos/build-app.sh --install`, and relaunch `Ferry.app`.
+   - **Android:** run `./android/build-release.sh` (using the persistent keystore at `~/.config/xorvo-apps/ferry-android.jks`) and publish a GitHub Release `v<version>` on `xorvo/ferry` attaching `dist/ferry-android-v<version>.apk` and `dist/SHA256SUMS.txt` so the in-app updater and Obtainium immediately pick it up.
+   - **iOS:** run `~/.agents/skills/ship-ios-app/scripts/testflight.sh .` and wait until the build is `VALID` / `IN_BETA_TESTING` on TestFlight.
+   - **Desktop release tarballs (when packaging):** attach any built desktop tarballs to the same GitHub Release.
+
 ## Build, test, and package
 
 Run commands from the repository root. See [installation instructions](README.md#install) for installing the desktop service and menu bar app.
