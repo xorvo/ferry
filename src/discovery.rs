@@ -10,9 +10,13 @@ use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    process::{Child, Command, Stdio},
-    sync::Mutex,
+    process::Command,
     time::{Duration, Instant},
+};
+#[cfg(target_os = "macos")]
+use std::{
+    process::{Child, Stdio},
+    sync::Mutex,
 };
 
 pub const MDNS_SERVICE_TYPE: &str = "_ferry._tcp.local.";
@@ -218,7 +222,7 @@ impl MdnsAdvertiser {
             .filter(|ip| !is_tailscale_ip(IpAddr::V4(*ip)))
             .map(IpAddr::V4)
             .collect();
-        let adv = Self {
+        let mut adv = Self {
             backend: MdnsBackend::MdnsSd {
                 daemon,
                 fullname: String::new(),
@@ -238,16 +242,17 @@ impl MdnsAdvertiser {
             Some(props),
         )?;
         let fullname = info.get_fullname().to_owned();
-        if let MdnsBackend::MdnsSd { daemon, .. } = &adv.backend {
-            daemon.register(info)?;
-        }
-        let mut adv = adv;
-        if let MdnsBackend::MdnsSd {
-            fullname: ref mut fn_slot,
-            ..
-        } = adv.backend
-        {
-            *fn_slot = fullname;
+        match &mut adv.backend {
+            MdnsBackend::MdnsSd {
+                daemon,
+                fullname: fn_slot,
+                ..
+            } => {
+                daemon.register(info)?;
+                *fn_slot = fullname;
+            }
+            #[cfg(target_os = "macos")]
+            MdnsBackend::MacDnsSd(_) => {}
         }
         Ok(adv)
     }

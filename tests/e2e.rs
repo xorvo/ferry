@@ -37,6 +37,10 @@ impl Node {
         let mut c = Command::new(BIN);
         c.env("HOME", &self.home)
             .env("SSH_CONNECTION", "1 2 3 4") // disable macOS GUI clipboard/notify side effects in tests
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_RUNTIME_DIR")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .current_dir(&self.home);
@@ -80,7 +84,9 @@ impl Node {
         for _ in 0..100 {
             let out = self.ok(&["status"]);
             let stdout = String::from_utf8_lossy(&out.stdout);
-            if stdout.contains("Daemon · running") {
+            if stdout.contains("Daemon · running")
+                && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+            {
                 return (guard, format!("127.0.0.1:{port}"));
             }
             thread::sleep(Duration::from_millis(30));
