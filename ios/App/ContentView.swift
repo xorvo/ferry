@@ -6,12 +6,11 @@ struct ContentView: View {
     @ObservedObject var server: FerryServer
     @Binding var incomingJoinBanner: String?
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedTab = 0
     @State private var showScannerFromSend = false
     @State private var showPinFromSend = false
     @State private var pinTargetPeer: FerryPeer?
-    @State private var globalToast: FerryToast?
+    @State private var statusToast: FerryToast?
 
     private var activePendingOffer: PendingIncomingOffer? {
         server.pendingOffers.first
@@ -23,6 +22,7 @@ struct ContentView: View {
                 store: store,
                 discovery: discovery,
                 server: server,
+                toast: $statusToast,
                 onOpenPairQR: { showScannerFromSend = true },
                 onOpenPairPIN: { peer in
                     pinTargetPeer = peer
@@ -32,31 +32,18 @@ struct ContentView: View {
             .tabItem { Label("Send", systemImage: "paperplane.fill") }
             .tag(0)
 
-            ReceiveTabView(store: store, server: server)
+            ReceiveTabView(store: store, server: server, toast: $statusToast)
                 .tabItem { Label("Receive", systemImage: "tray.and.arrow.down.fill") }
                 .badge(server.pendingOffers.count)
                 .tag(1)
 
-            DevicesTabView(store: store, discovery: discovery, server: server)
+            DevicesTabView(store: store, discovery: discovery, server: server, toast: $statusToast)
                 .tabItem { Label("Devices", systemImage: "laptopcomputer.and.iphone") }
                 .tag(2)
         }
-        .overlay(alignment: .top) {
-            if let toast = globalToast {
-                FerryToastView(toast: toast) {
-                    withAnimation(reduceMotion ? .easeOut(duration: 0.15) : FerryTheme.gestureSpring) {
-                        globalToast = nil
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 8)
-                .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-            }
-        }
-        .animation(reduceMotion ? .easeOut(duration: 0.16) : FerryTheme.gestureSpring, value: globalToast)
         .onChange(of: incomingJoinBanner) { _, msg in
             guard let msg else { return }
-            showGlobalToast(FerryToast(kind: .success, message: msg))
+            statusToast = FerryToast(kind: .success, message: msg)
             incomingJoinBanner = nil
         }
         .onChange(of: server.lastArrival) { _, rec in
@@ -65,12 +52,12 @@ struct ContentView: View {
             let summary = rec.kind == "text"
                 ? "Copied text from \(rec.senderName)"
                 : "Received \(rec.title) from \(rec.senderName)"
-            showGlobalToast(FerryToast(
+            statusToast = FerryToast(
                 kind: .info,
                 message: summary,
                 actionLabel: selectedTab == 1 ? nil : "View",
                 onAction: selectedTab == 1 ? nil : { selectedTab = 1 }
-            ))
+            )
         }
         .onChange(of: server.pendingOffers.first?.id) { _, newID in
             if newID != nil {
@@ -104,22 +91,12 @@ struct ContentView: View {
                 store.setFleetKey(key)
                 server.refreshBonjour()
                 discovery.refresh()
-                showGlobalToast(FerryToast(kind: .success, message: "Paired with My Devices"))
+                statusToast = FerryToast(kind: .success, message: "Paired with My Devices")
             }
         }
         .sheet(isPresented: $showPinFromSend) {
             PinJoinSheet(store: store, discovery: discovery, server: server, preselectedPeer: pinTargetPeer) { msg in
-                showGlobalToast(FerryToast(kind: .success, message: msg))
-            }
-        }
-    }
-
-    private func showGlobalToast(_ toast: FerryToast) {
-        globalToast = toast
-        let id = toast.id
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
-            if globalToast?.id == id {
-                globalToast = nil
+                statusToast = FerryToast(kind: .success, message: msg)
             }
         }
     }

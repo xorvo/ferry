@@ -40,6 +40,7 @@ struct SendTabView: View {
     @ObservedObject var store: FerryStore
     @ObservedObject var discovery: FerryDiscovery
     @ObservedObject var server: FerryServer
+    @Binding var toast: FerryToast?
     let onOpenPairQR: () -> Void
     let onOpenPairPIN: (FerryPeer?) -> Void
 
@@ -58,7 +59,6 @@ struct SendTabView: View {
     @State private var activeSendTask: Task<Void, Never>?
     @State private var waitingForApprovalOn: String?
     @State private var progress: TransferProgress?
-    @State private var toast: FerryToast?
 
     private var myDevices: [FerryPeer] {
         discovery.peers.filter(\.fleetVerified)
@@ -130,23 +130,7 @@ struct SendTabView: View {
                 discovery.refresh()
                 try? await Task.sleep(nanoseconds: 450_000_000)
             }
-            .overlay(alignment: .top) {
-                if let toast {
-                    FerryToastView(toast: toast) {
-                        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : FerryTheme.gestureSpring) {
-                            self.toast = nil
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 6)
-                    .transition(
-                        reduceMotion
-                            ? .opacity
-                            : .move(edge: .top).combined(with: .opacity)
-                    )
-                }
-            }
-            .animation(reduceMotion ? .easeOut(duration: 0.16) : FerryTheme.gestureSpring, value: toast)
+            .ferryStatusInset(toast: $toast)
             .navigationTitle("Ferry")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -677,11 +661,7 @@ struct SendTabView: View {
 
     private func showSuccess(_ msg: String) {
         FerryHaptics.success()
-        let banner = FerryToast(kind: .success, message: msg)
-        toast = banner
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
-            if toast?.id == banner.id { toast = nil }
-        }
+        toast = FerryToast(kind: .success, message: msg)
     }
 
     private func showError(_ msg: String, pairAction: Bool = false) {

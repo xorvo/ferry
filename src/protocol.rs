@@ -186,6 +186,18 @@ pub struct RecentReceived {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveTransferProgress {
+    pub transfer_id: String,
+    pub sender_name: String,
+    pub current_file: String,
+    pub bytes_received: u64,
+    pub total_bytes: u64,
+    pub bytes_per_second: u64,
+    pub item_index: usize,
+    pub total_items: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStateSnapshot {
     pub device_id: String,
     pub name: String,
@@ -203,6 +215,8 @@ pub struct DaemonStateSnapshot {
     pub folders: Vec<String>,
     pub inbox_path: String,
     pub pending_offers: Vec<PendingOfferSummary>,
+    #[serde(default)]
+    pub active_transfers: Vec<ActiveTransferProgress>,
     pub recent_received: Vec<RecentReceived>,
 }
 

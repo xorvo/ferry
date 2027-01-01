@@ -106,7 +106,7 @@ public struct FerryToast: Equatable {
     }
 }
 
-/// Fluid, swipe-up-to-dismiss toast banner with velocity threshold and reduced-motion support.
+/// Compact, non-blocking bottom status bar with swipe-down-to-dismiss and reduced-motion support.
 public struct FerryToastView: View {
     let toast: FerryToast
     let onDismiss: () -> Void
@@ -122,7 +122,7 @@ public struct FerryToastView: View {
     public var body: some View {
         HStack(spacing: 10) {
             Image(systemName: icon)
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(iconColor)
             Text(toast.message)
                 .font(.subheadline.weight(.medium))
@@ -139,7 +139,7 @@ public struct FerryToastView: View {
                     Text(label)
                         .font(.caption.weight(.bold))
                         .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 5)
                         .background(FerryTheme.lime, in: Capsule())
                         .foregroundStyle(.black)
                 }
@@ -156,28 +156,29 @@ public struct FerryToastView: View {
                     .contentShape(Circle())
             }
             .buttonStyle(FerryPressButtonStyle())
+            .accessibilityLabel("Dismiss status")
         }
         .padding(.leading, 14)
-        .padding(.trailing, 10)
-        .padding(.vertical, 11)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .background(tintFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(.trailing, 8)
+        .padding(.vertical, 9)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(tintFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(borderColor, lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+        .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
         .offset(y: dragY)
         .gesture(
             DragGesture(minimumDistance: 6)
                 .onChanged { val in
                     let dy = val.translation.height
-                    // Rubber-band downward drag, 1:1 upward drag
-                    dragY = dy < 0 ? dy : dy * 0.25
+                    // 1:1 downward drag to dismiss, subtle rubber-band upward
+                    dragY = dy > 0 ? dy : dy * 0.22
                 }
                 .onEnded { val in
                     let predicted = val.predictedEndTranslation.height
-                    if val.translation.height < -24 || predicted < -60 {
+                    if val.translation.height > 20 || predicted > 52 {
                         onDismiss()
                     } else {
                         withAnimation(reduceMotion ? .easeOut(duration: 0.16) : FerryTheme.gestureSpring) {
@@ -191,7 +192,7 @@ public struct FerryToastView: View {
     private var icon: String {
         switch toast.kind {
         case .success: return "checkmark.circle.fill"
-        case .info: return "arrow.down.circle.fill"
+        case .info: return "info.circle.fill"
         case .error: return "exclamationmark.triangle.fill"
         }
     }
@@ -206,9 +207,9 @@ public struct FerryToastView: View {
 
     private var tintFill: Color {
         switch toast.kind {
-        case .error: return Color(red: 0.22, green: 0.10, blue: 0.08).opacity(0.75)
-        case .info: return Color(red: 0.07, green: 0.14, blue: 0.16).opacity(0.75)
-        case .success: return Color(red: 0.09, green: 0.13, blue: 0.08).opacity(0.75)
+        case .error: return Color(red: 0.22, green: 0.10, blue: 0.08).opacity(0.82)
+        case .info: return Color(red: 0.07, green: 0.13, blue: 0.15).opacity(0.82)
+        case .success: return Color(red: 0.09, green: 0.13, blue: 0.08).opacity(0.82)
         }
     }
 
@@ -218,6 +219,56 @@ public struct FerryToastView: View {
         case .info: return FerryTheme.cyan.opacity(0.35)
         case .success: return FerryTheme.lime.opacity(0.35)
         }
+    }
+}
+
+/// Attaches a non-blocking status bar via `safeAreaInset(edge: .bottom)` so it sits cleanly
+/// above the tab bar without ever covering device cards or controls, and auto-dismisses.
+public struct FerryStatusInsetModifier: ViewModifier {
+    @Binding var toast: FerryToast?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public func body(content: Content) -> some View {
+        content
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if let active = toast {
+                    FerryToastView(toast: active) {
+                        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : FerryTheme.gestureSpring) {
+                            toast = nil
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 6)
+                    .padding(.bottom, 10)
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(reduceMotion ? .easeOut(duration: 0.16) : FerryTheme.gestureSpring, value: toast)
+            .task(id: toast?.id) {
+                guard let current = toast else { return }
+                let durationNs: UInt64
+                switch current.kind {
+                case .info:
+                    durationNs = current.actionLabel != nil ? 4_000_000_000 : 2_400_000_000
+                case .success:
+                    durationNs = 3_000_000_000
+                case .error:
+                    durationNs = current.actionLabel != nil ? 6_000_000_000 : 4_200_000_000
+                }
+                try? await Task.sleep(nanoseconds: durationNs)
+                guard !Task.isCancelled else { return }
+                if toast?.id == current.id {
+                    withAnimation(reduceMotion ? .easeOut(duration: 0.15) : FerryTheme.gestureSpring) {
+                        toast = nil
+                    }
+                }
+            }
+    }
+}
+
+public extension View {
+    func ferryStatusInset(toast: Binding<FerryToast?>) -> some View {
+        modifier(FerryStatusInsetModifier(toast: toast))
     }
 }
 

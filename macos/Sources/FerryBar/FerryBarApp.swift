@@ -2,6 +2,87 @@ import AppKit
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import SwiftUI
+import UserNotifications
+
+/// Native macOS UserNotification bridge so clicking a Ferry received banner reveals
+/// the file in Finder (instead of osascript launching Script Editor).
+final class FerryNotificationBridge: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    static let shared = FerryNotificationBridge()
+    private var configured = false
+
+    private var canUseUserNotifications: Bool {
+        Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+    }
+
+    func configure() {
+        guard !configured, canUseUserNotifications else { return }
+        configured = true
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    func postReceived(item: RecentReceived, inboxPath: String) {
+        guard canUseUserNotifications else { return }
+        let content = UNMutableNotificationContent()
+        switch item.kind {
+        case "text":
+            content.title = "Ferry · Text received"
+            content.body = "From \(item.senderName): \(item.title)"
+        case "folder":
+            content.title = "Ferry · Folder received"
+            content.body = "\(item.title) from \(item.senderName) → \(item.destination)"
+        default:
+            content.title = "Ferry · Received"
+            content.body = "\(item.title) from \(item.senderName) → \(item.destination)"
+        }
+        content.sound = .default
+        var info: [String: String] = ["inbox": inboxPath]
+        if let path = item.path {
+            info["path"] = path
+        }
+        content.userInfo = info
+        let req = UNNotificationRequest(identifier: "ferry-rx-\(item.id)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
+    }
+
+    func postPendingOffer(_ offer: PendingOfferSummary) {
+        guard canUseUserNotifications else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Ferry · From \(offer.senderName)"
+        content.body = "\(offer.summary) — click Ferry in the menu bar to accept"
+        content.sound = .default
+        content.userInfo = ["kind": "pending_offer"]
+        let req = UNNotificationRequest(identifier: "ferry-offer-\(offer.transferID)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let info = response.notification.request.content.userInfo
+        DispatchQueue.main.async {
+            if let path = info["path"] as? String,
+               FileManager.default.fileExists(atPath: path) {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+            } else if let inbox = info["inbox"] as? String {
+                try? FileManager.default.createDirectory(atPath: inbox, withIntermediateDirectories: true)
+                NSWorkspace.shared.open(URL(fileURLWithPath: inbox))
+            }
+        }
+        completionHandler()
+    }
+}
 
 @MainActor
 final class FerryBarModel: ObservableObject {
@@ -12,44 +93,92 @@ final class FerryBarModel: ObservableObject {
     @Published var copiedToast: String?
 
     private let client = ControlClient()
-    private var timer: Timer?
+    private var pollTask: Task<Void, Never>?
+    private var hasSeededNotifications = false
+    private var seenReceivedIDs: Set<String> = []
+    private var seenPendingOfferIDs: Set<String> = []
 
     init() {
-        refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refresh()
+        FerryNotificationBridge.shared.configure()
+        startPolling()
+    }
+
+    private func startPolling() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { break }
+                let snap = await self.fetchState()
+                let isBusy = !(snap?.activeTransfers.isEmpty ?? true) || !(snap?.pendingOffers.isEmpty ?? true)
+                let delayNs: UInt64 = isBusy ? 250_000_000 : 1_000_000_000
+                try? await Task.sleep(nanoseconds: delayNs)
             }
         }
     }
 
     func refresh() {
+        Task { _ = await fetchState() }
+    }
+
+    private func fetchState() async -> DaemonStateSnapshot? {
         let c = client
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                let snap = try c.getState(guiClient: true)
-                DispatchQueue.main.async {
-                    self.snapshot = snap
-                    self.isDaemonRunning = true
-                    self.lastError = nil
-                    if let pin = snap.activeInvitePin, let exp = snap.inviteExpiresAt {
-                        self.activeInvite = InviteOpenedPayload(
-                            pin: pin,
-                            expiresAt: exp,
-                            port: snap.port,
-                            fleetToken: snap.fleetToken
-                        )
-                    } else if self.activeInvite != nil {
-                        self.activeInvite = nil
-                    }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.isDaemonRunning = false
-                    self.lastError = error.localizedDescription
+        let result: Result<DaemonStateSnapshot, Error> = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    cont.resume(returning: .success(try c.getState(guiClient: true)))
+                } catch {
+                    cont.resume(returning: .failure(error))
                 }
             }
         }
+
+        switch result {
+        case .success(let snap):
+            self.processNotifications(for: snap)
+            self.snapshot = snap
+            self.isDaemonRunning = true
+            self.lastError = nil
+            if let pin = snap.activeInvitePin, let exp = snap.inviteExpiresAt {
+                self.activeInvite = InviteOpenedPayload(
+                    pin: pin,
+                    expiresAt: exp,
+                    port: snap.port,
+                    fleetToken: snap.fleetToken
+                )
+            } else if self.activeInvite != nil {
+                self.activeInvite = nil
+            }
+            return snap
+        case .failure(let error):
+            self.isDaemonRunning = false
+            self.lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    private func processNotifications(for snap: DaemonStateSnapshot) {
+        if !hasSeededNotifications {
+            hasSeededNotifications = true
+            seenReceivedIDs = Set(snap.recentReceived.map(\.id))
+            seenPendingOfferIDs = Set(snap.pendingOffers.map(\.transferID))
+            return
+        }
+
+        // Post native macOS notifications for newly received items (oldest first if batched)
+        let newItems = snap.recentReceived.filter { !seenReceivedIDs.contains($0.id) }
+        for item in newItems.reversed() {
+            seenReceivedIDs.insert(item.id)
+            FerryNotificationBridge.shared.postReceived(item: item, inboxPath: snap.inboxPath)
+        }
+
+        // Post native notifications for new Ask-mode offers
+        for offer in snap.pendingOffers where !seenPendingOfferIDs.contains(offer.transferID) {
+            seenPendingOfferIDs.insert(offer.transferID)
+            FerryNotificationBridge.shared.postPendingOffer(offer)
+        }
+        // Keep seenPendingOfferIDs bounded to active ones
+        let activePending = Set(snap.pendingOffers.map(\.transferID))
+        seenPendingOfferIDs.formIntersection(activePending)
     }
 
     func setPolicy(_ policy: DaemonPolicy) {
@@ -163,11 +292,24 @@ struct FerryBarApp: App {
             }
             .frame(width: 340)
         } label: {
+            let active = model.snapshot?.activeTransfers.first
             let pendingCount = model.snapshot?.pendingOffers.count ?? 0
-            HStack(spacing: 3) {
-                Image(systemName: pendingCount > 0 ? "tray.and.arrow.down.fill" : "paperplane.fill")
-                if pendingCount > 0 {
-                    Text("\(pendingCount)")
+            HStack(spacing: 4) {
+                if let active {
+                    Image(systemName: "arrow.down.circle.fill")
+                    if let speed = active.speedText {
+                        Text("\(active.percentInt)% · \(speed)")
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    } else {
+                        Text("\(active.percentInt)%")
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    }
+                } else {
+                    Image(systemName: pendingCount > 0 ? "tray.and.arrow.down.fill" : "paperplane.fill")
+                    if pendingCount > 0 {
+                        Text("\(pendingCount)")
+                            .monospacedDigit()
+                    }
                 }
             }
         }
@@ -215,6 +357,50 @@ private struct MenuBarPopoverView: View {
             }
 
             if let snap = model.snapshot {
+                // Live incoming transfers
+                if !snap.activeTransfers.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("RECEIVING")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.secondary)
+                        ForEach(snap.activeTransfers) { transfer in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("From \(transfer.senderName)")
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("\(transfer.percentInt)%")
+                                        .font(.caption.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(.tint)
+                                }
+                                Text(transfer.totalItems > 1
+                                     ? "\(transfer.currentFile) (\(transfer.itemIndex + 1)/\(transfer.totalItems))"
+                                     : transfer.currentFile)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                ProgressView(value: transfer.fraction)
+                                    .progressViewStyle(.linear)
+                                HStack {
+                                    Text("\(formatBytes(transfer.bytesReceived)) / \(formatBytes(transfer.totalBytes))")
+                                        .monospacedDigit()
+                                    Spacer()
+                                    if let speed = transfer.speedText {
+                                        Text(speed)
+                                            .monospacedDigit()
+                                    }
+                                }
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            }
+                            .padding(10)
+                            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+                        }
+                    }
+                }
+
                 // Pending incoming transfers (Ask mode)
                 if !snap.pendingOffers.isEmpty {
                     Divider()

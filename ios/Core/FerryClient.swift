@@ -123,6 +123,7 @@ public final class FerryClient {
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.waitsForConnectivity = false
+        cfg.networkServiceType = .responsiveData
         self.session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
     }
 
@@ -372,7 +373,7 @@ public final class FerryClient {
 
             var committedItems: [CommitItem] = []
             var completedBytes: Int64 = 0
-            let uploadStart = Date()
+            var totalWireSeconds: TimeInterval = 0
 
             do {
                 for (idx, file) in files.enumerated() {
@@ -397,40 +398,65 @@ public final class FerryClient {
                     putReq.setValue(String(verifiedSize), forHTTPHeaderField: "Content-Length")
                     applyAuth(to: &putReq, method: "PUT", path: itemPath, serverCertFP: fp, uploadToken: uploadToken)
 
+                    // Start timing after SHA-256 preparation so speed reflects true network throughput.
+                    let itemStart = Date()
                     let baseCompleted = completedBytes
                     let progressLock = NSLock()
                     var lastEmit = Date.distantPast
+                    var windowStart = itemStart
+                    var windowBytes: Int64 = 0
+                    var smoothedBps: Double = 0
+
                     delegate.onBytesSent = { sent, _ in
                         let now = Date()
                         progressLock.lock()
-                        let shouldEmit = now.timeIntervalSince(lastEmit) >= 0.08 || sent >= Int64(verifiedSize)
-                        if shouldEmit { lastEmit = now }
+                        let shouldEmit = now.timeIntervalSince(lastEmit) >= 0.10 || sent >= Int64(verifiedSize)
+                        let bps: Double
+                        if shouldEmit {
+                            lastEmit = now
+                            let dt = now.timeIntervalSince(windowStart)
+                            if dt >= 0.35 {
+                                let delta = max(0, sent - windowBytes)
+                                let inst = Double(delta) / dt
+                                smoothedBps = smoothedBps == 0 ? inst : (smoothedBps * 0.3 + inst * 0.7)
+                                windowStart = now
+                                windowBytes = sent
+                            }
+                            if smoothedBps > 0 {
+                                bps = smoothedBps
+                            } else {
+                                let elapsed = max(0.05, now.timeIntervalSince(itemStart))
+                                bps = Double(sent) / elapsed
+                            }
+                        } else {
+                            bps = 0
+                        }
                         progressLock.unlock()
                         guard shouldEmit else { return }
                         let totalDone = baseCompleted + sent
-                        let elapsed = max(0.05, now.timeIntervalSince(uploadStart))
                         onProgress?(TransferProgress(
                             currentFile: file.filename,
                             bytesSent: totalDone,
                             totalBytes: totalBytes,
-                            bytesPerSecond: Double(totalDone) / elapsed,
+                            bytesPerSecond: bps,
                             itemIndex: idx,
                             totalItems: files.count
                         ))
                     }
                     let (putData, putResp) = try await session.upload(for: putReq, fromFile: file.url)
                     delegate.onBytesSent = nil
+                    totalWireSeconds += max(0.001, Date().timeIntervalSince(itemStart))
                     let receipt = try decodeOrThrow(ItemUploadResponse.self, data: putData, response: putResp)
                     guard receipt.index == idx, receipt.size == verifiedSize, receipt.sha256 == localSHA else {
                         throw FerryClientError.hashMismatch(file.filename)
                     }
                     completedBytes += Int64(verifiedSize)
-                    let elapsed = max(0.05, Date().timeIntervalSince(uploadStart))
+                    let avgBps = Double(completedBytes) / max(0.05, totalWireSeconds)
                     onProgress?(TransferProgress(
                         currentFile: file.filename,
                         bytesSent: completedBytes,
                         totalBytes: totalBytes,
-                        bytesPerSecond: Double(completedBytes) / elapsed,
+                        bytesPerSecond: avgBps,
                         itemIndex: idx + 1,
                         totalItems: files.count
                     ))

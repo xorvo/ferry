@@ -12,10 +12,11 @@ use crate::{
         control_socket_path, home, lock_file, platform_name, valid_filename, valid_rel_path,
     },
     protocol::{
-        CommitRequest, CommitResponse, ControlRequest, ControlResponse, DaemonStateSnapshot,
-        ErrorResponse, InfoResponse, ItemUploadResponse, JoinFinishRequest, JoinFinishResponse,
-        JoinStartRequest, JoinStartResponse, OfferDecision, OfferKind, OfferRequest, OfferResponse,
-        PROTOCOL_VERSION, PendingOfferSummary, RecentReceived, TransferStatusResponse,
+        ActiveTransferProgress, CommitRequest, CommitResponse, ControlRequest, ControlResponse,
+        DaemonStateSnapshot, ErrorResponse, InfoResponse, ItemUploadResponse, JoinFinishRequest,
+        JoinFinishResponse, JoinStartRequest, JoinStartResponse, OfferDecision, OfferKind,
+        OfferRequest, OfferResponse, PROTOCOL_VERSION, PendingOfferSummary, RecentReceived,
+        TransferStatusResponse,
     },
     storage::{self, StagedFolderItem},
 };
@@ -34,12 +35,15 @@ use std::{
     net::SocketAddr,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tempfile::{NamedTempFile, TempDir};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter},
     net::{TcpListener, UnixListener},
     sync::oneshot,
 };
@@ -107,11 +111,122 @@ struct StagedFolderSlot {
     sha256: Option<String>,
 }
 
+const DISK_WRITE_BUFFER_BYTES: usize = 1024 * 1024;
+const HTTP_MAX_BUF_BYTES: usize = 1024 * 1024;
+
+struct TransferProgressTrack {
+    completed_bytes: AtomicU64,
+    current_item_bytes: AtomicU64,
+    item_index: AtomicUsize,
+    total_items: usize,
+    total_bytes: u64,
+    current_file: Mutex<String>,
+    first_byte_at: Mutex<Option<Instant>>,
+    speed_window: Mutex<(Instant, u64, u64)>,
+}
+
+impl TransferProgressTrack {
+    fn new(initial_file: String, total_items: usize, total_bytes: u64) -> Self {
+        Self {
+            completed_bytes: AtomicU64::new(0),
+            current_item_bytes: AtomicU64::new(0),
+            item_index: AtomicUsize::new(0),
+            total_items,
+            total_bytes,
+            current_file: Mutex::new(initial_file),
+            first_byte_at: Mutex::new(None),
+            speed_window: Mutex::new((Instant::now(), 0, 0)),
+        }
+    }
+
+    fn begin_item(&self, index: usize, filename: String) {
+        self.item_index.store(index, Ordering::Relaxed);
+        self.current_item_bytes.store(0, Ordering::Relaxed);
+        if let Ok(mut f) = self.current_file.lock() {
+            *f = filename;
+        }
+        if let Ok(mut first) = self.first_byte_at.lock()
+            && first.is_none()
+        {
+            let now = Instant::now();
+            *first = Some(now);
+            if let Ok(mut win) = self.speed_window.lock() {
+                *win = (now, self.completed_bytes.load(Ordering::Relaxed), 0);
+            }
+        }
+    }
+
+    fn add_bytes(&self, n: u64) {
+        self.current_item_bytes.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn finish_item(&self, size: u64) {
+        self.completed_bytes.fetch_add(size, Ordering::Relaxed);
+        self.current_item_bytes.store(0, Ordering::Relaxed);
+    }
+
+    fn abort_item(&self) {
+        self.current_item_bytes.store(0, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self, transfer_id: &str, sender_name: &str) -> ActiveTransferProgress {
+        let bytes_received = (self.completed_bytes.load(Ordering::Relaxed)
+            + self.current_item_bytes.load(Ordering::Relaxed))
+        .min(self.total_bytes.max(1));
+        let bytes_per_second = {
+            let first = self.first_byte_at.lock().ok().and_then(|g| *g);
+            if let Some(first_at) = first {
+                let now = Instant::now();
+                if let Ok(mut win) = self.speed_window.lock() {
+                    let dt = now.duration_since(win.0).as_secs_f64();
+                    if dt >= 0.35 {
+                        let delta = bytes_received.saturating_sub(win.1);
+                        let inst = (delta as f64 / dt) as u64;
+                        win.2 = if win.2 == 0 {
+                            inst
+                        } else {
+                            (win.2 * 3 + inst * 7) / 10
+                        };
+                        win.0 = now;
+                        win.1 = bytes_received;
+                    }
+                    if win.2 > 0 {
+                        win.2
+                    } else {
+                        let elapsed = first_at.elapsed().as_secs_f64().max(0.05);
+                        (bytes_received as f64 / elapsed) as u64
+                    }
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        };
+        let current_file = self
+            .current_file
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        ActiveTransferProgress {
+            transfer_id: transfer_id.to_owned(),
+            sender_name: sender_name.to_owned(),
+            current_file,
+            bytes_received,
+            total_bytes: self.total_bytes,
+            bytes_per_second,
+            item_index: self.item_index.load(Ordering::Relaxed),
+            total_items: self.total_items,
+        }
+    }
+}
+
 struct ActiveTransfer {
     upload_token: String,
     sender_name: String,
     destination: Destination,
     created: Instant,
+    progress: Arc<TransferProgressTrack>,
     target: StagedTarget,
 }
 
@@ -152,6 +267,17 @@ impl ServerState {
         if let Ok(mut g) = self.last_gui_poll.lock() {
             *g = Some(Instant::now());
         }
+    }
+
+    fn notify_desktop(&self, title: &str, body: &str) {
+        // On macOS, when Ferry.app (FerryBar) is actively polling the daemon,
+        // it posts native UNUserNotificationCenter alerts with Ferry's app icon
+        // and click-to-reveal-in-Finder. Skip osascript so clicking a banner
+        // never opens Script Editor.
+        if cfg!(target_os = "macos") && self.has_active_gui() {
+            return;
+        }
+        desktop::notify(title, body);
     }
 
     fn record_received(&self, item: RecentReceived) {
@@ -297,6 +423,15 @@ impl ServerState {
             list.sort_by_key(|p| p.created_at);
             list
         };
+        let active_transfers = {
+            let guard = self.transfers.lock().expect("transfers mutex");
+            let mut list: Vec<(Instant, ActiveTransferProgress)> = guard
+                .iter()
+                .map(|(id, t)| (t.created, t.progress.snapshot(id, &t.sender_name)))
+                .collect();
+            list.sort_by_key(|(created, _)| *created);
+            list.into_iter().map(|(_, p)| p).collect()
+        };
         let recent_received = self.recent_received.lock().expect("recent mutex").clone();
         let local_ips = discovery::local_ipv4_addrs()
             .into_iter()
@@ -316,6 +451,7 @@ impl ServerState {
             folders: cfg.folder_names(),
             inbox_path,
             pending_offers,
+            active_transfers,
             recent_received,
         })
     }
@@ -443,6 +579,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
                         });
                         let _ = http1::Builder::new()
                             .keep_alive(true)
+                            .max_buf_size(HTTP_MAX_BUF_BYTES)
                             .serve_connection(TokioIo::new(tls), svc)
                             .await;
                     });
@@ -846,7 +983,7 @@ fn handle_pending_offer(
             }
         });
     } else if state.has_active_gui() {
-        desktop::notify(
+        state.notify_desktop(
             &format!("Ferry · From {sender_name}"),
             &format!("{summary_for_prompt} — open Ferry in menu bar to accept"),
         );
@@ -926,7 +1063,7 @@ fn accept_offer_into_transfer(
             } else {
                 format!("From {}: {preview}", offer.sender_name)
             };
-            desktop::notify("Ferry · Text received", &note_body);
+            state.notify_desktop("Ferry · Text received", &note_body);
             state.record_received(RecentReceived {
                 id: random_hex(8),
                 timestamp: expiry::now().unwrap_or(0),
@@ -965,12 +1102,23 @@ fn accept_offer_into_transfer(
                     sha256: None,
                 });
             }
+            let total_bytes: u64 = slots.iter().map(|s| s.expected_size).sum();
+            let initial_file = slots
+                .first()
+                .map(|s| s.requested.clone())
+                .unwrap_or_default();
+            let progress = Arc::new(TransferProgressTrack::new(
+                initial_file,
+                slots.len(),
+                total_bytes,
+            ));
             let upload_token = random_hex(16);
             let transfer = ActiveTransfer {
                 upload_token: upload_token.clone(),
                 sender_name: offer.sender_name,
                 destination: offer.destination,
                 created: Instant::now(),
+                progress,
                 target: StagedTarget::Files {
                     dest_dir,
                     items: slots,
@@ -1038,12 +1186,23 @@ fn accept_offer_into_transfer(
                     sha256: None,
                 });
             }
+            let total_bytes: u64 = slots.iter().map(|s| s.expected_size).sum();
+            let initial_file = slots
+                .first()
+                .map(|s| s.rel_path.clone())
+                .unwrap_or_else(|| root_name.clone());
+            let progress = Arc::new(TransferProgressTrack::new(
+                initial_file,
+                slots.len(),
+                total_bytes,
+            ));
             let upload_token = random_hex(16);
             let transfer = ActiveTransfer {
                 upload_token: upload_token.clone(),
                 sender_name: offer.sender_name,
                 destination: offer.destination,
                 created: Instant::now(),
+                progress,
                 target: StagedTarget::Folder {
                     dest_dir,
                     root_name,
@@ -1263,8 +1422,16 @@ async fn handle_upload_item(
         .unwrap_or("");
 
     enum Prep {
-        File { expected: u64, temp: NamedTempFile },
-        FolderFile { expected: u64, dest_path: PathBuf },
+        File {
+            expected: u64,
+            temp: NamedTempFile,
+            progress: Arc<TransferProgressTrack>,
+        },
+        FolderFile {
+            expected: u64,
+            dest_path: PathBuf,
+            progress: Arc<TransferProgressTrack>,
+        },
     }
 
     let prep = {
@@ -1275,6 +1442,7 @@ async fn handle_upload_item(
         if !ct_eq_hex(&t.upload_token, token) {
             return err_resp(StatusCode::FORBIDDEN, "Invalid upload token");
         }
+        let progress = t.progress.clone();
         match &t.target {
             StagedTarget::Files { dest_dir, items } => {
                 let Some(slot) = items.get(index) else {
@@ -1283,6 +1451,7 @@ async fn handle_upload_item(
                 if slot.staged.is_some() {
                     return err_resp(StatusCode::CONFLICT, "Item already uploaded");
                 }
+                progress.begin_item(index, slot.requested.clone());
                 match tempfile::Builder::new()
                     .prefix(".ferry-")
                     .tempfile_in(dest_dir)
@@ -1290,6 +1459,7 @@ async fn handle_upload_item(
                     Ok(temp) => Prep::File {
                         expected: slot.expected_size,
                         temp,
+                        progress,
                     },
                     Err(e) => {
                         return err_resp(
@@ -1311,6 +1481,7 @@ async fn handle_upload_item(
                 let Ok(rel) = valid_rel_path(&slot.rel_path) else {
                     return err_resp(StatusCode::BAD_REQUEST, "Invalid relative path");
                 };
+                progress.begin_item(index, slot.rel_path.clone());
                 let dest_path = staging_dir.path().join(rel);
                 if let Some(parent) = dest_path.parent()
                     && let Err(e) = fs::create_dir_all(parent)
@@ -1323,56 +1494,79 @@ async fn handle_upload_item(
                 Prep::FolderFile {
                     expected: slot.expected_size,
                     dest_path,
+                    progress,
                 }
             }
         }
     };
 
     match prep {
-        Prep::File { expected, temp } => {
+        Prep::File {
+            expected,
+            temp,
+            progress,
+        } => {
             let file_clone = match temp.as_file().try_clone() {
                 Ok(f) => f,
                 Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
             };
-            let mut async_file = tokio::fs::File::from_std(file_clone);
+            let mut writer = BufWriter::with_capacity(
+                DISK_WRITE_BUFFER_BYTES,
+                tokio::fs::File::from_std(file_clone),
+            );
             let mut hasher = Sha256::new();
             let mut received = 0u64;
             while let Some(frame) = body.frame().await {
                 let frame = match frame {
                     Ok(f) => f,
                     Err(e) => {
+                        progress.abort_item();
                         return err_resp(StatusCode::BAD_REQUEST, format!("Stream error: {e}"));
                     }
                 };
                 if let Ok(data) = frame.into_data() {
-                    received += data.len() as u64;
+                    let chunk_len = data.len() as u64;
+                    received += chunk_len;
                     if received > expected {
+                        progress.abort_item();
                         return err_resp(
                             StatusCode::BAD_REQUEST,
                             "Received more bytes than declared",
                         );
                     }
                     hasher.update(&data);
-                    if let Err(e) = async_file.write_all(&data).await {
+                    if let Err(e) = writer.write_all(&data).await {
+                        progress.abort_item();
                         return err_resp(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             format!("Disk write error: {e}"),
                         );
                     }
+                    progress.add_bytes(chunk_len);
                 }
             }
             if received != expected {
+                progress.abort_item();
                 return err_resp(
                     StatusCode::BAD_REQUEST,
                     "Received fewer bytes than declared",
                 );
             }
-            if let Err(e) = async_file.sync_all().await {
+            if let Err(e) = writer.flush().await {
+                progress.abort_item();
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Flush error: {e}"),
+                );
+            }
+            if let Err(e) = writer.into_inner().sync_all().await {
+                progress.abort_item();
                 return err_resp(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("Sync error: {e}"),
                 );
             }
+            progress.finish_item(expected);
             let sha256 = hex::encode(hasher.finalize());
             let mut transfers = state.transfers.lock().expect("transfers mutex");
             let Some(t) = transfers.get_mut(transfer_id) else {
@@ -1394,6 +1588,7 @@ async fn handle_upload_item(
         Prep::FolderFile {
             expected,
             dest_path,
+            progress,
         } => {
             let std_file = match fs::OpenOptions::new()
                 .write(true)
@@ -1403,26 +1598,33 @@ async fn handle_upload_item(
             {
                 Ok(f) => f,
                 Err(e) => {
+                    progress.abort_item();
                     return err_resp(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("Could not create staged file: {e}"),
                     );
                 }
             };
-            let mut async_file = tokio::fs::File::from_std(std_file);
+            let mut writer = BufWriter::with_capacity(
+                DISK_WRITE_BUFFER_BYTES,
+                tokio::fs::File::from_std(std_file),
+            );
             let mut hasher = Sha256::new();
             let mut received = 0u64;
             while let Some(frame) = body.frame().await {
                 let frame = match frame {
                     Ok(f) => f,
                     Err(e) => {
+                        progress.abort_item();
                         let _ = fs::remove_file(&dest_path);
                         return err_resp(StatusCode::BAD_REQUEST, format!("Stream error: {e}"));
                     }
                 };
                 if let Ok(data) = frame.into_data() {
-                    received += data.len() as u64;
+                    let chunk_len = data.len() as u64;
+                    received += chunk_len;
                     if received > expected {
+                        progress.abort_item();
                         let _ = fs::remove_file(&dest_path);
                         return err_resp(
                             StatusCode::BAD_REQUEST,
@@ -1430,29 +1632,42 @@ async fn handle_upload_item(
                         );
                     }
                     hasher.update(&data);
-                    if let Err(e) = async_file.write_all(&data).await {
+                    if let Err(e) = writer.write_all(&data).await {
+                        progress.abort_item();
                         let _ = fs::remove_file(&dest_path);
                         return err_resp(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             format!("Disk write error: {e}"),
                         );
                     }
+                    progress.add_bytes(chunk_len);
                 }
             }
             if received != expected {
+                progress.abort_item();
                 let _ = fs::remove_file(&dest_path);
                 return err_resp(
                     StatusCode::BAD_REQUEST,
                     "Received fewer bytes than declared",
                 );
             }
-            if let Err(e) = async_file.sync_all().await {
+            if let Err(e) = writer.flush().await {
+                progress.abort_item();
+                let _ = fs::remove_file(&dest_path);
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Flush error: {e}"),
+                );
+            }
+            if let Err(e) = writer.into_inner().sync_all().await {
+                progress.abort_item();
                 let _ = fs::remove_file(&dest_path);
                 return err_resp(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("Sync error: {e}"),
                 );
             }
+            progress.finish_item(expected);
             let sha256 = hex::encode(hasher.finalize());
             let mut transfers = state.transfers.lock().expect("transfers mutex");
             let Some(t) = transfers.get_mut(transfer_id) else {
@@ -1575,7 +1790,7 @@ fn handle_commit(
                     destination: transfer.destination.label().to_owned(),
                 });
             }
-            desktop::notify("Ferry · Received", &body);
+            state.notify_desktop("Ferry · Received", &body);
             json_resp(
                 StatusCode::OK,
                 &CommitResponse {
@@ -1631,7 +1846,7 @@ fn handle_commit(
                         size: total_size,
                         destination: transfer.destination.label().to_owned(),
                     });
-                    desktop::notify(
+                    state.notify_desktop(
                         "Ferry · Folder received",
                         &format!(
                             "{final_root}/ ({} files) from {} → {}",

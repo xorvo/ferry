@@ -73,6 +73,44 @@ struct RecentReceived: Codable, Identifiable, Equatable {
     }
 }
 
+struct ActiveTransferProgress: Codable, Identifiable, Equatable {
+    let transferID: String
+    let senderName: String
+    let currentFile: String
+    let bytesReceived: UInt64
+    let totalBytes: UInt64
+    let bytesPerSecond: UInt64
+    let itemIndex: Int
+    let totalItems: Int
+
+    var id: String { transferID }
+
+    var fraction: Double {
+        guard totalBytes > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(bytesReceived) / Double(totalBytes)))
+    }
+
+    var percentInt: Int {
+        Int((fraction * 100.0).rounded())
+    }
+
+    var speedText: String? {
+        guard bytesPerSecond > 0 else { return nil }
+        return "\(ByteCountFormatter.string(fromByteCount: Int64(bytesPerSecond), countStyle: .file))/s"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case transferID = "transfer_id"
+        case senderName = "sender_name"
+        case currentFile = "current_file"
+        case bytesReceived = "bytes_received"
+        case totalBytes = "total_bytes"
+        case bytesPerSecond = "bytes_per_second"
+        case itemIndex = "item_index"
+        case totalItems = "total_items"
+    }
+}
+
 struct DaemonStateSnapshot: Codable, Equatable {
     let deviceID: String
     let name: String
@@ -86,6 +124,7 @@ struct DaemonStateSnapshot: Codable, Equatable {
     let folders: [String]
     let inboxPath: String
     let pendingOffers: [PendingOfferSummary]
+    let activeTransfers: [ActiveTransferProgress]
     let recentReceived: [RecentReceived]
 
     enum CodingKeys: String, CodingKey {
@@ -101,7 +140,26 @@ struct DaemonStateSnapshot: Codable, Equatable {
         case folders
         case inboxPath = "inbox_path"
         case pendingOffers = "pending_offers"
+        case activeTransfers = "active_transfers"
         case recentReceived = "recent_received"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceID = try c.decode(String.self, forKey: .deviceID)
+        name = try c.decode(String.self, forKey: .name)
+        port = try c.decode(UInt16.self, forKey: .port)
+        policy = try c.decode(DaemonPolicy.self, forKey: .policy)
+        fleetID = try c.decodeIfPresent(String.self, forKey: .fleetID)
+        fleetToken = try c.decodeIfPresent(String.self, forKey: .fleetToken)
+        activeInvitePin = try c.decodeIfPresent(String.self, forKey: .activeInvitePin)
+        inviteExpiresAt = try c.decodeIfPresent(UInt64.self, forKey: .inviteExpiresAt)
+        localIPs = try c.decode([String].self, forKey: .localIPs)
+        folders = try c.decode([String].self, forKey: .folders)
+        inboxPath = try c.decode(String.self, forKey: .inboxPath)
+        pendingOffers = try c.decode([PendingOfferSummary].self, forKey: .pendingOffers)
+        activeTransfers = try c.decodeIfPresent([ActiveTransferProgress].self, forKey: .activeTransfers) ?? []
+        recentReceived = try c.decode([RecentReceived].self, forKey: .recentReceived)
     }
 }
 

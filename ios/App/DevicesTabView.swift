@@ -4,8 +4,8 @@ struct DevicesTabView: View {
     @ObservedObject var store: FerryStore
     @ObservedObject var discovery: FerryDiscovery
     @ObservedObject var server: FerryServer
+    @Binding var toast: FerryToast?
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showScanner = false
     @State private var showTokenAlert = false
     @State private var showPinSheet = false
@@ -15,7 +15,6 @@ struct DevicesTabView: View {
     @State private var showUnpairConfirm = false
     @State private var tokenDraft = ""
     @State private var renameDraft = ""
-    @State private var toast: FerryToast?
 
     var body: some View {
         NavigationStack {
@@ -171,19 +170,7 @@ struct DevicesTabView: View {
             }
             .scrollContentBackground(.hidden)
             .background(FerryTheme.canvas)
-            .overlay(alignment: .top) {
-                if let toast {
-                    FerryToastView(toast: toast) {
-                        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : FerryTheme.gestureSpring) {
-                            self.toast = nil
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 6)
-                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-                }
-            }
-            .animation(reduceMotion ? .easeOut(duration: 0.16) : FerryTheme.gestureSpring, value: toast)
+            .ferryStatusInset(toast: $toast)
             .navigationTitle("Devices")
             .sheet(isPresented: $showScanner) {
                 QRScannerSheet { key in
@@ -244,11 +231,7 @@ struct DevicesTabView: View {
 
     private func showSuccess(_ msg: String) {
         FerryHaptics.success()
-        let banner = FerryToast(kind: .success, message: msg)
-        toast = banner
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) {
-            if toast?.id == banner.id { toast = nil }
-        }
+        toast = FerryToast(kind: .success, message: msg)
     }
 
     private func joinWithToken(_ raw: String) {

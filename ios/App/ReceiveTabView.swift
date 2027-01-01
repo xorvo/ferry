@@ -6,13 +6,13 @@ import SwiftUI
 struct ReceiveTabView: View {
     @ObservedObject var store: FerryStore
     @ObservedObject var server: FerryServer
+    @Binding var toast: FerryToast?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var openURL
     @State private var previewURL: URL?
     @State private var browsingFolder: ReceivedRecord?
     @State private var savedPhotoIDs: Set<String> = []
-    @State private var toast: FerryToast?
     @State private var pulse = false
 
     var body: some View {
@@ -42,19 +42,7 @@ struct ReceiveTabView: View {
                 .animation(reduceMotion ? .easeOut(duration: 0.16) : FerryTheme.uiSpring, value: server.incomingTransfer != nil)
             }
             .background(FerryTheme.canvas.ignoresSafeArea())
-            .overlay(alignment: .top) {
-                if let toast {
-                    FerryToastView(toast: toast) {
-                        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : FerryTheme.gestureSpring) {
-                            self.toast = nil
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 6)
-                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-                }
-            }
-            .animation(reduceMotion ? .easeOut(duration: 0.16) : FerryTheme.gestureSpring, value: toast)
+            .ferryStatusInset(toast: $toast)
             .navigationTitle("Receive")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -445,11 +433,7 @@ struct ReceiveTabView: View {
 
     private func showToast(_ msg: String) {
         FerryHaptics.success()
-        let t = FerryToast(kind: .success, message: msg)
-        toast = t
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) {
-            if toast?.id == t.id { toast = nil }
-        }
+        toast = FerryToast(kind: .success, message: msg)
     }
 
     private func saveToPhotos(url: URL, id: String) {
