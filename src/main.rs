@@ -609,7 +609,7 @@ async fn run(command: Option<Command>) -> Result<()> {
                     match p.policy {
                         Policy::Ask => ("○", "asks to accept"),
                         Policy::Open => ("○", "open"),
-                        Policy::FleetOnly => ("⊘", "pairing required"),
+                        Policy::FleetOnly => ("⊘", "fleet only"),
                     }
                 };
                 println!(
@@ -951,7 +951,7 @@ async fn run(command: Option<Command>) -> Result<()> {
                     println!(
                         "{}",
                         if trust {
-                            "Accepted and added sender to My Devices."
+                            "Accepted and added sender to Fleet."
                         } else {
                             "Accepted transfer."
                         }

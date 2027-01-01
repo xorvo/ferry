@@ -1477,7 +1477,7 @@ async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Response<Full
             }
             (Policy::FleetOnly, AuthTrust::Unauthenticated) => err_resp(
                 StatusCode::FORBIDDEN,
-                "This device only accepts paired devices. Pair once with QR or PIN, or switch its receive policy to Ask.",
+                "This device only accepts Fleet devices. Join its Fleet or switch its receive policy to Ask.",
             ),
         };
     }

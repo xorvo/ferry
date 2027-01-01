@@ -17,8 +17,8 @@ public enum FerryPolicy: String, Codable, CaseIterable, Identifiable {
 
     public var displayName: String {
         switch self {
-        case .ask: return "Ask (Auto-accept My Devices)"
-        case .fleetOnly: return "My Devices Only"
+        case .ask: return "Ask (Auto-accept Fleet)"
+        case .fleetOnly: return "Fleet Only"
         case .open: return "Everyone on Network"
         }
     }
@@ -26,7 +26,7 @@ public enum FerryPolicy: String, Codable, CaseIterable, Identifiable {
     public var shortName: String {
         switch self {
         case .ask: return "Ask"
-        case .fleetOnly: return "My Devices"
+        case .fleetOnly: return "Fleet Only"
         case .open: return "Open"
         }
     }
@@ -34,9 +34,9 @@ public enum FerryPolicy: String, Codable, CaseIterable, Identifiable {
     public var summary: String {
         switch self {
         case .ask:
-            return "Your paired devices send automatically. Unpaired devices prompt you to Accept or Accept & Trust."
+            return "Your Fleet devices send automatically. Other nearby devices prompt you to Accept or Accept & Trust."
         case .fleetOnly:
-            return "Only your paired devices can send to this iPhone. Unpaired devices are ignored."
+            return "Only your Fleet devices can send to this iPhone. Other devices are ignored."
         case .open:
             return "Any device on your LAN or Tailscale can send files without prompting."
         }
@@ -579,7 +579,7 @@ public enum PeerAccessState: Equatable {
         case .trusted: return "Auto-accept"
         case .askRequired: return "Asks to accept"
         case .open: return "Open"
-        case .locked: return "Pairing required"
+        case .locked: return "Fleet only"
         }
     }
 }

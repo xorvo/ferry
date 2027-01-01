@@ -97,10 +97,10 @@ class MainActivity : ComponentActivity() {
                                 app.store.setFleetKey(key)
                                 app.refreshAdvertisement()
                                 app.discovery.refresh()
-                                statusToast = FerryToast(FerryToast.Kind.SUCCESS, "Paired with My Devices")
+                                statusToast = FerryToast(FerryToast.Kind.SUCCESS, "Joined Fleet")
                             }
                             .onFailure { e ->
-                                statusToast = FerryToast(FerryToast.Kind.ERROR, e.message ?: "Invalid pair link")
+                                statusToast = FerryToast(FerryToast.Kind.ERROR, e.message ?: "Invalid invite link")
                             }
                     }
                 }
@@ -139,7 +139,7 @@ class MainActivity : ComponentActivity() {
                             app.store.setFleetKey(key)
                             app.refreshAdvertisement()
                             app.discovery.refresh()
-                            statusToast = FerryToast(FerryToast.Kind.SUCCESS, "Paired with My Devices")
+                            statusToast = FerryToast(FerryToast.Kind.SUCCESS, "Joined Fleet")
                         }
                         .onFailure { e ->
                             statusToast = FerryToast(FerryToast.Kind.ERROR, e.message ?: "Not a Ferry QR code")
@@ -149,7 +149,7 @@ class MainActivity : ComponentActivity() {
                 fun launchQrScanner() {
                     val opts = ScanOptions().apply {
                         setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                        setPrompt("Scan Ferry pairing QR code")
+                        setPrompt("Scan Ferry Fleet QR code")
                         setBeepEnabled(false)
                         setOrientationLocked(true)
                     }

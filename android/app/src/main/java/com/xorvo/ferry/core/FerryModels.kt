@@ -46,22 +46,22 @@ enum class FerryPolicy(val wireValue: String) {
 
     val displayName: String
         get() = when (this) {
-            ASK -> "Ask (Auto-accept My Devices)"
-            FLEET_ONLY -> "My Devices Only"
+            ASK -> "Ask (Auto-accept Fleet)"
+            FLEET_ONLY -> "Fleet Only"
             OPEN -> "Everyone on Network"
         }
 
     val shortName: String
         get() = when (this) {
             ASK -> "Ask"
-            FLEET_ONLY -> "My Devices"
+            FLEET_ONLY -> "Fleet Only"
             OPEN -> "Open"
         }
 
     val summary: String
         get() = when (this) {
-            ASK -> "Your paired devices send automatically. Unpaired devices prompt you to Accept or Accept & Trust."
-            FLEET_ONLY -> "Only your paired devices can send to this phone. Unpaired devices are ignored."
+            ASK -> "Your Fleet devices send automatically. Other nearby devices prompt you to Accept or Accept & Trust."
+            FLEET_ONLY -> "Only your Fleet devices can send to this phone. Other devices are ignored."
             OPEN -> "Any device on your LAN or Tailscale can send files without prompting."
         }
 }
@@ -365,7 +365,7 @@ enum class PeerAccessState(val label: String) {
     TRUSTED("Auto-accept"),
     ASK_REQUIRED("Asks to accept"),
     OPEN("Open"),
-    LOCKED("Pairing required")
+    LOCKED("Fleet only")
 }
 
 data class FerryPeer(

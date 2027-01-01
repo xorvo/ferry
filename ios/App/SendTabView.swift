@@ -590,7 +590,7 @@ struct SendTabView: View {
                     Image(systemName: "hand.raised.fill")
                         .font(.caption)
                         .foregroundStyle(FerryTheme.cyan)
-                    Text("\(peer.name) will ask to accept. Tap “Accept & Always Trust” there once to pair automatically.")
+                    Text("\(peer.name) will ask to accept. Tap “Accept & Always Trust” there once to add to Fleet.")
                         .font(.caption)
                         .foregroundStyle(FerryTheme.sub)
                 }
@@ -641,7 +641,7 @@ struct SendTabView: View {
                     .font(.title3)
                     .foregroundStyle(FerryTheme.amber)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(peer.name) requires pairing")
+                    Text("\(peer.name) only accepts Fleet devices")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(FerryTheme.ink)
                     Text("Scan its QR code, enter its 6-digit PIN, or switch its receive policy to Ask.")
@@ -692,7 +692,7 @@ struct SendTabView: View {
                 Text("Waiting for \(peerName) to accept…")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(FerryTheme.ink)
-                Text("Choose “Accept & Always Trust” there once to pair automatically.")
+                Text("Choose “Accept & Always Trust” there once to join its Fleet.")
                     .font(.caption)
                     .foregroundStyle(FerryTheme.sub)
             }
@@ -746,7 +746,7 @@ struct SendTabView: View {
         toast = FerryToast(
             kind: .error,
             message: msg,
-            actionLabel: pairAction ? "Pair" : nil,
+            actionLabel: pairAction ? "Join Fleet" : nil,
             onAction: pairAction ? onOpenPairQR : nil
         )
     }
@@ -794,7 +794,7 @@ struct SendTabView: View {
             } else {
                 base = "Sent text to \(peer.name)"
             }
-            showSuccess(trusted ? "\(base) · Paired!" : base)
+            showSuccess(trusted ? "\(base) · Joined Fleet!" : base)
         } catch let err as FerryClientError {
             switch err {
             case .cancelled:
@@ -883,7 +883,7 @@ struct SendTabView: View {
             let base = res.saved.count == 1
                 ? "Sent \(res.saved[0].savedAs) → \(peer.name)"
                 : "Sent \(res.saved.count) files → \(peer.name)"
-            showSuccess(trusted ? "\(base) · Paired!" : base)
+            showSuccess(trusted ? "\(base) · Joined Fleet!" : base)
         } catch let err as FerryClientError {
             switch err {
             case .cancelled:
@@ -953,7 +953,7 @@ struct SendTabView: View {
             let base = res.saved.count == 1
                 ? "Sent \(res.saved[0].savedAs) → \(peer.name)"
                 : "Sent \(res.saved.count) items → \(peer.name)"
-            showSuccess(trusted ? "\(base) · Paired!" : base)
+            showSuccess(trusted ? "\(base) · Joined Fleet!" : base)
         } catch let err as FerryClientError {
             switch err {
             case .cancelled:

@@ -99,7 +99,7 @@ struct QRScannerSheet: View {
             dismiss()
         } else {
             FerryHaptics.warning()
-            invalidNotice = "Not a Ferry pairing QR code"
+            invalidNotice = "Not a Ferry Fleet QR code"
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
                 invalidNotice = nil
             }
@@ -241,7 +241,7 @@ private struct CameraPreviewRepresentable: UIViewControllerRepresentable {
 
         private func showCameraUnavailable() {
             let label = UILabel()
-            label.text = "Camera unavailable.\nPaste the pair link or use a 6-digit PIN instead."
+            label.text = "Camera unavailable.\nPaste the invite link or use a 6-digit PIN instead."
             label.textColor = .white
             label.numberOfLines = 0
             label.textAlignment = .center

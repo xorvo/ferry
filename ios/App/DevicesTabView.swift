@@ -155,22 +155,24 @@ struct DevicesTabView: View {
                         FerryHaptics.tap()
                         showPinSheet = true
                     } label: {
-                        Label("Enter 6-Digit LAN PIN", systemImage: "number.square")
+                        Label("Join via 6-Digit PIN", systemImage: "number.square")
                     }
 
-                    Button {
-                        FerryHaptics.tap()
-                        server.openInvite(minutes: 5)
-                        showInviteSheet = true
-                    } label: {
-                        Label("Show QR & PIN for Another Device", systemImage: "qrcode")
+                    if store.fleetKey != nil {
+                        Button {
+                            FerryHaptics.tap()
+                            server.openInvite(minutes: 5)
+                            showInviteSheet = true
+                        } label: {
+                            Label("Add to Fleet (QR & PIN)", systemImage: "qrcode")
+                        }
                     }
 
                     Button {
                         FerryHaptics.tap()
                         showTokenAlert = true
                     } label: {
-                        Label("Paste Pair Link", systemImage: "key.fill")
+                        Label("Paste Invite Link", systemImage: "key.fill")
                     }
 
                     if store.fleetKey != nil {
@@ -232,14 +234,14 @@ struct DevicesTabView: View {
                     store.setFleetKey(key)
                     server.refreshBonjour()
                     discovery.refresh()
-                    showSuccess("Paired with My Devices")
+                    showSuccess("Joined Fleet")
                 }
             }
-            .alert("Paste Pair Link", isPresented: $showTokenAlert) {
+            .alert("Paste Invite Link", isPresented: $showTokenAlert) {
                 TextField("ferry://join?v=2&k=...", text: $tokenDraft)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
-                Button("Pair") {
+                Button("Join Fleet") {
                     joinWithToken(tokenDraft)
                     tokenDraft = ""
                 }
@@ -272,16 +274,16 @@ struct DevicesTabView: View {
                 }
                 .presentationDetents([.medium])
             }
-            .alert("Reset Pairing Key?", isPresented: $showUnpairConfirm) {
-                Button("Reset", role: .destructive) {
+            .alert("Leave Fleet?", isPresented: $showUnpairConfirm) {
+                Button("Leave", role: .destructive) {
                     store.setFleetKey(nil)
                     server.refreshBonjour()
                     discovery.refresh()
-                    showSuccess("Cleared pairing key on this iPhone")
+                    showSuccess("Left Fleet on this iPhone")
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This iPhone will no longer auto-accept transfers from your paired fleet until you pair again.")
+                Text("This iPhone will no longer auto-accept transfers from your Fleet until you join again.")
             }
             .sheet(isPresented: $showPinSheet) {
                 PinJoinSheet(store: store, discovery: discovery, server: server, preselectedPeer: nil) { msg in
@@ -313,7 +315,7 @@ struct DevicesTabView: View {
             store.setFleetKey(key)
             server.refreshBonjour()
             discovery.refresh()
-            showSuccess("Paired with My Devices")
+            showSuccess("Joined Fleet")
         } catch {
             FerryHaptics.error()
             toast = FerryToast(kind: .error, message: error.localizedDescription)
@@ -365,9 +367,9 @@ private struct InviteDeviceSheet: View {
 
                     Button {
                         UIPasteboard.general.string = fk.token
-                        onCopied("Pair link copied")
+                        onCopied("Invite link copied")
                     } label: {
-                        Label("Copy Pair Link", systemImage: "doc.on.doc")
+                        Label("Copy Invite Link", systemImage: "doc.on.doc")
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(.black)
                             .frame(maxWidth: .infinity)
@@ -381,7 +383,7 @@ private struct InviteDeviceSheet: View {
             .padding()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(FerryTheme.canvas.ignoresSafeArea())
-            .navigationTitle("Pair Another Device")
+            .navigationTitle("Add to Fleet")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -422,7 +424,7 @@ struct PinJoinSheet: View {
                         Image(systemName: peer.platformIcon)
                             .foregroundStyle(FerryTheme.lime)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Pairing with \(peer.name)")
+                            Text("Joining \(peer.name)’s Fleet")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(FerryTheme.ink)
                             Text("\(peer.via.label) · \(peer.host)")
@@ -437,7 +439,7 @@ struct PinJoinSheet: View {
                     .background(FerryTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(FerryTheme.lime.opacity(0.3), lineWidth: 1))
                 } else {
-                    Text("Open Pair Device in Ferry on your Mac (or run `ferry invite` on Linux) and enter the 6-digit PIN.")
+                    Text("Open Add to Fleet in Ferry on your Mac (or run `ferry invite` on Linux) and enter the 6-digit PIN.")
                         .font(.subheadline)
                         .foregroundStyle(FerryTheme.sub)
                         .multilineTextAlignment(.center)
@@ -489,7 +491,7 @@ struct PinJoinSheet: View {
                 if isJoining {
                     HStack(spacing: 10) {
                         ProgressView().tint(FerryTheme.lime)
-                        Text("Verifying PIN & pairing…")
+                        Text("Verifying PIN & joining Fleet…")
                             .font(.subheadline)
                             .foregroundStyle(FerryTheme.sub)
                     }
@@ -519,14 +521,14 @@ struct PinJoinSheet: View {
             }
             .padding(20)
             .background(FerryTheme.canvas.ignoresSafeArea())
-            .navigationTitle("Pair via PIN")
+            .navigationTitle("Join via PIN")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Pair") {
+                    Button("Join") {
                         Task { await performPinJoin() }
                     }
                     .fontWeight(.bold)
@@ -575,7 +577,7 @@ struct PinJoinSheet: View {
                     throw NSError(
                         domain: "FerryJoin",
                         code: 1,
-                        userInfo: [NSLocalizedDescriptionKey: "No inviting device found. Open Pair Device on your Mac (or run 'ferry invite') or enter its IP below."]
+                        userInfo: [NSLocalizedDescriptionKey: "No inviting device found. Open Add to Fleet on your Mac (or run 'ferry invite') or enter its IP below."]
                     )
                 }
                 targetHost = inv.host
@@ -588,7 +590,7 @@ struct PinJoinSheet: View {
             server.refreshBonjour()
             discovery.refresh()
             FerryHaptics.success()
-            onPaired("Paired with My Devices")
+            onPaired("Joined Fleet")
             dismiss()
         } catch {
             FerryHaptics.error()

@@ -529,7 +529,7 @@ final class FerryBarModel: ObservableObject {
     func copyPairLink(_ token: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(token, forType: .string)
-        copiedToast = "Pair link copied"
+        copiedToast = "Invite link copied"
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
             self.copiedToast = nil
         }
@@ -640,7 +640,7 @@ final class FerryMenuController: NSObject, NSApplicationDelegate, NSPopoverDeleg
             let menu = NSMenu()
             let entries: [(String, Selector)] = [
                 ("Open Ferry", #selector(openMain)),
-                ("Pair Device (QR & PIN)…", #selector(openPair)),
+                ("Add to Fleet (QR & PIN)…", #selector(openPair)),
                 ("Open Inbox", #selector(openInbox)),
                 ("Settings…", #selector(openSettings)),
                 ("Quit Ferry", #selector(quitApp)),
@@ -737,7 +737,7 @@ private struct FerryPopoverRoot: View {
                 FerryMainQueueView(model: model)
             case .pair:
                 VStack(spacing: 0) {
-                    backHeader("Pair Device")
+                    backHeader("Add to Fleet")
                     Divider()
                     FerryPairInlineView(model: model)
                 }
@@ -853,14 +853,14 @@ private struct FerryMainQueueView: View {
                 .frame(height: 42)
             }
             Spacer(minLength: 4)
-            headerIcon("qrcode", "Pair Device (QR & PIN)") {
+            headerIcon("qrcode", "Add to Fleet (QR & PIN)") {
                 model.openPairPage()
             }
             headerIcon("folder", "Open Inbox") {
                 model.openInbox()
             }
             Menu {
-                Button("Pair Device (QR & PIN)…") { model.openPairPage() }
+                Button("Add to Fleet (QR & PIN)…") { model.openPairPage() }
                 Button("Open Inbox") { model.openInbox() }
                 Divider()
                 Button("Settings…") { model.page = .settings }
@@ -1167,7 +1167,7 @@ private struct FerryMainQueueView: View {
                 }
             }
             Spacer()
-            Button("Pair") { model.openPairPage() }
+            Button("Add to Fleet") { model.openPairPage() }
             Button("Settings") { model.page = .settings }
         }
         .buttonStyle(.plain)
@@ -1221,7 +1221,7 @@ private struct FerryPairInlineView: View {
                     Button {
                         model.copyPairLink(token)
                     } label: {
-                        Text(model.copiedToast ?? "Copy Pair Link")
+                        Text(model.copiedToast ?? "Copy Invite Link")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(Xorvo.onAccent)
                             .padding(.horizontal, 14)

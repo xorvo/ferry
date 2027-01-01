@@ -119,7 +119,7 @@ struct ContentView: View {
                 store.setFleetKey(key)
                 server.refreshBonjour()
                 discovery.refresh()
-                statusToast = FerryToast(kind: .success, message: "Paired with My Devices")
+                statusToast = FerryToast(kind: .success, message: "Joined Fleet")
             }
         }
         .sheet(isPresented: $showPinFromSend) {
@@ -201,7 +201,7 @@ private struct IncomingOfferSheet: View {
                 }
                 .padding(.horizontal, 18)
 
-                Text("“Always Trust” pairs your devices once so future transfers arrive automatically without prompting.")
+                Text("“Always Trust” adds this device to your Fleet so future transfers arrive automatically without prompting.")
                     .font(.caption2)
                     .foregroundStyle(FerryTheme.sub)
                     .multilineTextAlignment(.center)

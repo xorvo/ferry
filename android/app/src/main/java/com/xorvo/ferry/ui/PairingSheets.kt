@@ -147,7 +147,7 @@ fun IncomingOfferSheet(
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "“Always Trust” pairs your devices once so future transfers arrive automatically.",
+                text = "“Always Trust” adds this device to your Fleet so future transfers arrive automatically.",
                 color = FerryColors.Sub,
                 fontSize = 11.5.sp,
                 textAlign = TextAlign.Center
@@ -189,7 +189,7 @@ fun InviteDeviceSheet(
                 .fillMaxWidth()
                 .padding(horizontal = 24.dp, vertical = 12.dp)
         ) {
-            Text("Pair Another Device", color = FerryColors.Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text("Add to Fleet", color = FerryColors.Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(6.dp))
             Text(
                 text = "Scan this QR code or enter the 6-digit PIN on your Mac, Linux, iPhone, or Android device.",
@@ -207,7 +207,7 @@ fun InviteDeviceSheet(
                 ) {
                     Image(
                         bitmap = qrBitmap.asImageBitmap(),
-                        contentDescription = "Ferry Pairing QR",
+                        contentDescription = "Ferry Fleet QR",
                         modifier = Modifier.padding(12.dp)
                     )
                 }
@@ -236,8 +236,8 @@ fun InviteDeviceSheet(
             Button(
                 onClick = {
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("Ferry Pair Link", fleetKey.token))
-                    onCopied("Pair link copied")
+                    cm.setPrimaryClip(ClipData.newPlainText("Ferry Invite Link", fleetKey.token))
+                    onCopied("Invite link copied")
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = FerryColors.Lime, contentColor = Color.Black),
                 shape = RoundedCornerShape(14.dp),
@@ -247,7 +247,7 @@ fun InviteDeviceSheet(
             ) {
                 Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Copy Pair Link", fontWeight = FontWeight.Bold)
+                Text("Copy Invite Link", fontWeight = FontWeight.Bold)
             }
             Spacer(Modifier.height(24.dp))
         }
@@ -289,7 +289,7 @@ fun PinJoinSheet(
             Text("Join with 6-Digit PIN", color = FerryColors.Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "Run “ferry invite” or open Pair Device on your other device, then enter its 6-digit PIN.",
+                text = "Run “ferry invite” or open Add to Fleet on your other device, then enter its 6-digit PIN.",
                 color = FerryColors.Sub,
                 fontSize = 12.5.sp
             )
@@ -380,11 +380,11 @@ fun PinJoinSheet(
                             .onSuccess { key ->
                                 store.setFleetKey(key)
                                 discovery.refresh()
-                                onPaired("Paired with My Devices")
+                                onPaired("Joined Fleet")
                                 onDismiss()
                             }
                             .onFailure { e ->
-                                errText = e.message ?: "Pairing failed"
+                                errText = e.message ?: "Failed to join Fleet"
                                 busy = false
                             }
                     }
@@ -398,7 +398,7 @@ fun PinJoinSheet(
                 if (busy) {
                     CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                 } else {
-                    Text("Pair Device", fontWeight = FontWeight.Bold)
+                    Text("Join Fleet", fontWeight = FontWeight.Bold)
                 }
             }
             Spacer(Modifier.height(24.dp))

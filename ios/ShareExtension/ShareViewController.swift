@@ -163,7 +163,7 @@ private struct ShareExtensionView: View {
                         .background(FerryTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     } else {
                         if !myDevices.isEmpty {
-                            sectionTitle("My Devices")
+                            sectionTitle("My Fleet")
                             VStack(spacing: 8) {
                                 ForEach(myDevices) { peer in sharePeerRow(peer) }
                             }
@@ -341,7 +341,7 @@ private struct ShareExtensionView: View {
         Button {
             guard peer.canSend else {
                 FerryHaptics.warning()
-                errorText = "\(peer.name) requires pairing. Open the Ferry app to scan its QR or enter a PIN."
+                errorText = "\(peer.name) only accepts Fleet devices. Open Ferry to join its Fleet."
                 return
             }
             FerryHaptics.selection()

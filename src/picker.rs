@@ -160,7 +160,7 @@ impl Picker<'_> {
                     match p.policy {
                         crate::model::Policy::Ask => "asks to accept".to_owned(),
                         crate::model::Policy::Open => p.default_dest.label().to_owned(),
-                        crate::model::Policy::FleetOnly => "pairing required".to_owned(),
+                        crate::model::Policy::FleetOnly => "fleet only".to_owned(),
                     }
                 };
                 (

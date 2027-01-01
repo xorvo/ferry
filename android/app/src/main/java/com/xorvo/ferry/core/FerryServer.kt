@@ -557,7 +557,7 @@ class FerryServer(
                     else code to errJson("Offer rejected")
                 }
                 store.policy == FerryPolicy.ASK -> handlePendingOffer(senderDeviceId, offer)
-                else -> 403 to errJson("This phone only accepts paired devices. Pair with QR or PIN, or set policy to Ask.")
+                else -> 403 to errJson("This phone only accepts Fleet devices. Join its Fleet or set policy to Ask.")
             }
         }
 

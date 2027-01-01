@@ -652,7 +652,7 @@ private final class ServerEngine {
                 let senderID = headers["x-ferry-device-id"] ?? ""
                 return handlePendingOffer(offer, senderDeviceID: senderID)
             case .fleetOnly:
-                return .error(403, "This device only accepts paired devices. Pair once or switch receive policy to Ask.")
+                return .error(403, "This device only accepts Fleet devices. Join its Fleet or switch receive policy to Ask.")
             }
         }
 

@@ -300,16 +300,18 @@ fun DevicesTab(
                         }
                     }
                     HorizontalDivider(color = FerryColors.Hairline)
-                    SettingsRow(Icons.Rounded.QrCodeScanner, "Scan QR Code", onClick = onScanQr)
+                    SettingsRow(Icons.Rounded.QrCodeScanner, "Scan Fleet QR", onClick = onScanQr)
                     HorizontalDivider(color = FerryColors.Hairline)
-                    SettingsRow(Icons.Rounded.Pin, "Enter 6-Digit LAN PIN", onClick = onOpenPin)
-                    HorizontalDivider(color = FerryColors.Hairline)
-                    SettingsRow(Icons.Rounded.QrCode, "Show QR & PIN for Another Device") {
-                        app.server.openInvite(minutes = 5)
-                        showInviteSheet = true
+                    SettingsRow(Icons.Rounded.Pin, "Join via 6-Digit PIN", onClick = onOpenPin)
+                    if (fleetKey != null) {
+                        HorizontalDivider(color = FerryColors.Hairline)
+                        SettingsRow(Icons.Rounded.QrCode, "Add to Fleet (QR & PIN)") {
+                            app.server.openInvite(minutes = 5)
+                            showInviteSheet = true
+                        }
                     }
                     HorizontalDivider(color = FerryColors.Hairline)
-                    SettingsRow(Icons.Rounded.Key, "Paste Pair Link") { showTokenDialog = true }
+                    SettingsRow(Icons.Rounded.Key, "Paste Invite Link") { showTokenDialog = true }
                     if (fleetKey != null) {
                         HorizontalDivider(color = FerryColors.Hairline)
                         SettingsRow(
@@ -454,7 +456,7 @@ fun DevicesTab(
         AlertDialog(
             onDismissRequest = { showTokenDialog = false },
             containerColor = FerryColors.Surface,
-            title = { Text("Paste Pair Link", color = FerryColors.Ink) },
+            title = { Text("Paste Invite Link", color = FerryColors.Ink) },
             text = {
                 OutlinedTextField(
                     value = draft,
@@ -470,13 +472,13 @@ fun DevicesTab(
                             app.store.setFleetKey(key)
                             app.refreshAdvertisement()
                             app.discovery.refresh()
-                            onToast(FerryToast(FerryToast.Kind.SUCCESS, "Paired with My Devices"))
+                            onToast(FerryToast(FerryToast.Kind.SUCCESS, "Joined Fleet"))
                         }
                         .onFailure { e ->
-                            onToast(FerryToast(FerryToast.Kind.ERROR, e.message ?: "Invalid pair link"))
+                            onToast(FerryToast(FerryToast.Kind.ERROR, e.message ?: "Invalid invite link"))
                         }
                     showTokenDialog = false
-                }) { Text("Pair", color = FerryColors.Lime) }
+                }) { Text("Join Fleet", color = FerryColors.Lime) }
             },
             dismissButton = {
                 TextButton(onClick = { showTokenDialog = false }) { Text("Cancel") }
@@ -488,10 +490,10 @@ fun DevicesTab(
         AlertDialog(
             onDismissRequest = { showResetConfirm = false },
             containerColor = FerryColors.Surface,
-            title = { Text("Reset Pairing Key?", color = FerryColors.Ink) },
+            title = { Text("Leave Fleet?", color = FerryColors.Ink) },
             text = {
                 Text(
-                    "This phone will no longer auto-accept transfers from your paired devices until you pair again.",
+                    "This phone will no longer auto-accept transfers from your Fleet until you join again.",
                     color = FerryColors.Sub
                 )
             },
@@ -500,9 +502,9 @@ fun DevicesTab(
                     app.store.setFleetKey(null)
                     app.refreshAdvertisement()
                     app.discovery.refresh()
-                    onToast(FerryToast(FerryToast.Kind.INFO, "Cleared pairing key"))
+                    onToast(FerryToast(FerryToast.Kind.INFO, "Left Fleet on this phone"))
                     showResetConfirm = false
-                }) { Text("Reset", color = FerryColors.Coral) }
+                }) { Text("Leave", color = FerryColors.Coral) }
             },
             dismissButton = {
                 TextButton(onClick = { showResetConfirm = false }) { Text("Cancel") }

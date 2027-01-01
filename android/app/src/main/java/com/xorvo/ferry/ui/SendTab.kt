@@ -184,13 +184,13 @@ fun SendTab(
                     res.savedAs != null -> "Saved to ${peer.name} as ${res.savedAs}"
                     else -> "Sent text to ${peer.name}"
                 }
-                onToast(FerryToast(FerryToast.Kind.SUCCESS, if (paired) "$base · Paired!" else base))
+                onToast(FerryToast(FerryToast.Kind.SUCCESS, if (paired) "$base · Joined Fleet!" else base))
             } catch (e: FerryClientException) {
                 when (e.code) {
                     FerryClientException.Kind.CANCELLED ->
                         onToast(FerryToast(FerryToast.Kind.INFO, "Transfer cancelled"))
                     FerryClientException.Kind.PAIRING_REQUIRED ->
-                        onToast(FerryToast(FerryToast.Kind.ERROR, e.message, "Pair", onOpenPairQr))
+                        onToast(FerryToast(FerryToast.Kind.ERROR, e.message, "Join Fleet", onOpenPairQr))
                     else ->
                         onToast(FerryToast(FerryToast.Kind.ERROR, e.message))
                 }
@@ -240,13 +240,13 @@ fun SendTab(
                 } else {
                     "Sent ${res.saved.size} files → ${peer.name}"
                 }
-                onToast(FerryToast(FerryToast.Kind.SUCCESS, if (paired) "$base · Paired!" else base))
+                onToast(FerryToast(FerryToast.Kind.SUCCESS, if (paired) "$base · Joined Fleet!" else base))
             } catch (e: FerryClientException) {
                 when (e.code) {
                     FerryClientException.Kind.CANCELLED ->
                         onToast(FerryToast(FerryToast.Kind.INFO, "Transfer cancelled"))
                     FerryClientException.Kind.PAIRING_REQUIRED ->
-                        onToast(FerryToast(FerryToast.Kind.ERROR, e.message, "Pair", onOpenPairQr))
+                        onToast(FerryToast(FerryToast.Kind.ERROR, e.message, "Join Fleet", onOpenPairQr))
                     else ->
                         onToast(FerryToast(FerryToast.Kind.ERROR, e.message))
                 }
@@ -940,10 +940,10 @@ private fun LockedPeerCard(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
-            Text("${peer.name} requires pairing", color = FerryColors.Ink, fontWeight = FontWeight.Bold, fontSize = 15.5.sp)
+            Text("${peer.name} only accepts Fleet devices", color = FerryColors.Ink, fontWeight = FontWeight.Bold, fontSize = 15.5.sp)
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "Pair once with QR or a 6-digit PIN so your devices auto-accept transfers.",
+                text = "Join its Fleet with QR or a 6-digit PIN so your devices auto-accept transfers.",
                 color = FerryColors.Sub,
                 fontSize = 12.5.sp
             )
@@ -989,7 +989,7 @@ private fun WaitingApprovalCard(peerName: String, onCancel: () -> Unit) {
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text("Waiting for $peerName to accept…", color = FerryColors.Ink, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                Text("Tap “Accept & Always Trust” there once to pair.", color = FerryColors.Sub, fontSize = 12.sp)
+                Text("Tap “Accept & Always Trust” there once to join its Fleet.", color = FerryColors.Sub, fontSize = 12.sp)
             }
             TextButton(onClick = onCancel) {
                 Text("Cancel", color = FerryColors.Amber, fontWeight = FontWeight.Bold)

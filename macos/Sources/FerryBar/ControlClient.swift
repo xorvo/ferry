@@ -11,7 +11,7 @@ enum DaemonPolicy: String, Codable, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .ask: return "Ask"
-        case .fleetOnly: return "Paired Only"
+        case .fleetOnly: return "Fleet Only"
         case .open: return "Open"
         }
     }
