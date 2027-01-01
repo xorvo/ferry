@@ -279,6 +279,7 @@ final class FerryBarModel: ObservableObject {
     @Published var copiedToast: String?
     @Published var page: FerryBarPage = .main
     @Published var notificationAuthStatus: UNAuthorizationStatus = .notDetermined
+    @Published var updateState: FerryUpdateState = .idle
 
     var onStatusAppearanceChanged: (() -> Void)?
     var onClosePopover: (() -> Void)?
@@ -534,6 +535,132 @@ final class FerryBarModel: ObservableObject {
             self.copiedToast = nil
         }
     }
+
+    var currentVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.2"
+    }
+
+    func checkForUpdates() {
+        updateState = .checking
+        let current = currentVersion
+        Task {
+            do {
+                let release = try await FerryMacUpdater.checkLatest(currentVersion: current)
+                if let release {
+                    self.updateState = .available(release)
+                } else {
+                    self.updateState = .upToDate(current)
+                }
+            } catch {
+                self.updateState = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    func installUpdate(_ release: FerryMacRelease) {
+        updateState = .installing("Downloading v\(release.version)…")
+        Task {
+            do {
+                try await FerryMacUpdater.downloadAndInstall(release) { stage in
+                    Task { @MainActor in self.updateState = .installing(stage) }
+                }
+                self.updateState = .upToDate(release.version)
+            } catch {
+                self.updateState = .failed(error.localizedDescription)
+            }
+        }
+    }
+}
+
+struct FerryMacRelease: Equatable {
+    let version: String
+    let downloadURL: URL
+    let assetName: String
+}
+
+enum FerryUpdateState: Equatable {
+    case idle
+    case checking
+    case upToDate(String)
+    case available(FerryMacRelease)
+    case installing(String)
+    case failed(String)
+}
+
+enum FerryMacUpdater {
+    static var archSuffix: String {
+        #if arch(arm64)
+        return "Darwin-arm64"
+        #else
+        return "Darwin-x86_64"
+        #endif
+    }
+
+    static func checkLatest(currentVersion: String) async throws -> FerryMacRelease? {
+        var req = URLRequest(url: URL(string: "https://api.github.com/repos/xorvo/ferry/releases/latest")!)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("FerryMac/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 15
+
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            throw NSError(domain: "FerryUpdate", code: code, userInfo: [NSLocalizedDescriptionKey: "GitHub returned HTTP \(code)"])
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tag = json["tag_name"] as? String else {
+            throw NSError(domain: "FerryUpdate", code: 1, userInfo: [NSLocalizedDescriptionKey: "Malformed release metadata"])
+        }
+        let latest = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+        guard isNewer(latest, than: currentVersion) else {
+            return nil
+        }
+        let wantAsset = "ferry-\(archSuffix).tar.gz"
+        let assets = (json["assets"] as? [[String: Any]]) ?? []
+        guard let match = assets.first(where: { ($0["name"] as? String) == wantAsset }),
+              let urlStr = match["browser_download_url"] as? String,
+              let url = URL(string: urlStr) else {
+            throw NSError(domain: "FerryUpdate", code: 2, userInfo: [NSLocalizedDescriptionKey: "v\(latest) has no \(wantAsset) asset yet"])
+        }
+        return FerryMacRelease(version: latest, downloadURL: url, assetName: wantAsset)
+    }
+
+    static func downloadAndInstall(_ release: FerryMacRelease, onStage: @escaping @Sendable (String) -> Void) async throws {
+        let (tmpFile, response) = try await URLSession.shared.download(from: release.downloadURL)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw NSError(domain: "FerryUpdate", code: 3, userInfo: [NSLocalizedDescriptionKey: "Download failed"])
+        }
+        onStage("Installing v\(release.version)…")
+        let workDir = FileManager.default.temporaryDirectory.appendingPathComponent("ferry-update-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        let tgzPath = workDir.appendingPathComponent(release.assetName)
+        try FileManager.default.moveItem(at: tmpFile, to: tgzPath)
+
+        // Extract and run install.sh asynchronously so the new Ferry.app replaces and relaunches cleanly.
+        let script = """
+        set -eu
+        tar -xzf "\(tgzPath.path)" -C "\(workDir.path)"
+        DIR="$(find "\(workDir.path)" -maxdepth 1 -type d -name 'ferry-*' | head -n1)"
+        [ -n "$DIR" ] && "$DIR/install.sh"
+        rm -rf "\(workDir.path)"
+        """
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", script]
+        try proc.run()
+    }
+
+    private static func isNewer(_ a: String, than b: String) -> Bool {
+        let pa = a.split(separator: ".").map { Int($0) ?? 0 }
+        let pb = b.split(separator: ".").map { Int($0) ?? 0 }
+        let n = max(pa.count, pb.count)
+        for i in 0..<n {
+            let va = i < pa.count ? pa[i] : 0
+            let vb = i < pb.count ? pb[i] : 0
+            if va != vb { return va > vb }
+        }
+        return false
+    }
 }
 
 // MARK: - AppKit Menu Bar Controller (Zero-Gap NSPopover)
@@ -620,7 +747,14 @@ final class FerryMenuController: NSObject, NSApplicationDelegate, NSPopoverDeleg
                 return event
             }
         }
-        popover.contentViewController?.view.window?.makeKey()
+        if let window = popover.contentViewController?.view.window {
+            window.makeKey()
+            // Clear initial first responder so AppKit doesn't draw a blue focus ring on open.
+            window.makeFirstResponder(nil)
+            DispatchQueue.main.async { [weak window] in
+                window?.makeFirstResponder(nil)
+            }
+        }
     }
 
     func popoverDidClose(_ notification: Notification) {
@@ -752,6 +886,7 @@ private struct FerryPopoverRoot: View {
         .frame(width: Xorvo.width, height: Xorvo.height)
         .background(Xorvo.canvas)
         .tint(Xorvo.accent)
+        .focusEffectDisabled()
     }
 
     private func backHeader(_ title: String) -> some View {
@@ -1382,6 +1517,41 @@ private struct FerrySettingsInlineView: View {
 
                 Divider()
 
+                // Updates
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("UPDATES")
+                        .font(.system(size: 10, weight: .semibold))
+                        .tracking(1.6)
+                        .foregroundStyle(Xorvo.muted)
+                    HStack {
+                        updateStatusLabel
+                        Spacer()
+                        switch model.updateState {
+                        case .checking, .installing:
+                            ProgressView().controlSize(.small)
+                        case .available(let release):
+                            Button("Update to v\(release.version)") {
+                                model.installUpdate(release)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Xorvo.onAccent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Xorvo.accent, in: RoundedRectangle(cornerRadius: 6))
+                        default:
+                            Button("Check for Updates") {
+                                model.checkForUpdates()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Xorvo.readInk)
+                        }
+                    }
+                }
+
+                Divider()
+
                 HStack {
                     Button("Quit Ferry") {
                         NSApp.terminate(nil)
@@ -1393,6 +1563,37 @@ private struct FerrySettingsInlineView: View {
                 }
             }
             .padding(Xorvo.inset)
+        }
+    }
+
+    @ViewBuilder
+    private var updateStatusLabel: some View {
+        switch model.updateState {
+        case .idle:
+            Text("Version \(model.currentVersion)")
+                .font(.system(size: 13))
+                .foregroundStyle(Xorvo.readInk)
+        case .checking:
+            Text("Checking GitHub Releases…")
+                .font(.system(size: 13))
+                .foregroundStyle(Xorvo.muted)
+        case .upToDate(let v):
+            Text("v\(v) is up to date")
+                .font(.system(size: 13))
+                .foregroundStyle(Xorvo.accent)
+        case .available(let rel):
+            Text("v\(rel.version) available")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Xorvo.accent)
+        case .installing(let stage):
+            Text(stage)
+                .font(.system(size: 13))
+                .foregroundStyle(Xorvo.accent)
+        case .failed(let msg):
+            Text(msg)
+                .font(.system(size: 12))
+                .foregroundStyle(Xorvo.ember)
+                .lineLimit(2)
         }
     }
 

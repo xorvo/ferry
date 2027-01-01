@@ -27,6 +27,17 @@ if [ -e "$bin/ferry" ] || [ -L "$bin/ferry" ]; then
 fi
 mv -f "$stage" "$bin/ferry"
 echo "Installed $bin/ferry"
+if [ "$(uname -s)" = "Darwin" ] && [ -d "./Ferry.app" ]; then
+  mkdir -p "$HOME/Applications"
+  rm -rf "$HOME/Applications/Ferry.app"
+  cp -R "./Ferry.app" "$HOME/Applications/Ferry.app"
+  echo "Installed $HOME/Applications/Ferry.app"
+  if [ "$service" = 1 ] && pgrep -f "$HOME/Applications/Ferry.app/Contents/MacOS/FerryBar" >/dev/null 2>&1; then
+    pkill -f "$HOME/Applications/Ferry.app/Contents/MacOS/FerryBar" 2>/dev/null || true
+    sleep 0.3
+    open "$HOME/Applications/Ferry.app" 2>/dev/null || true
+  fi
+fi
 case ":$PATH:" in *":$bin:"*) ;; *) echo 'Add ~/.local/bin to PATH or run ~/.local/bin/ferry directly.' ;; esac
 if [ "$service" = 0 ]; then exit 0; fi
 case "$(uname -s)" in
