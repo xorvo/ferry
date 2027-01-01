@@ -1226,7 +1226,7 @@ private final class ConnectionReader {
 
     private struct StreamState {
         let prep: ServerEngine.UploadPrep
-        let fileHandle: FileHandle
+        let fd: Int32
         var hasher: SHA256
         var receivedInItem: UInt64
         var remaining: UInt64
@@ -1263,7 +1263,7 @@ private final class ConnectionReader {
 
     private func abortStream() {
         if let st = activeStream {
-            try? st.fileHandle.close()
+            Darwin.close(st.fd)
             try? FileManager.default.removeItem(at: st.prep.stagingURL)
             activeStream = nil
             engine.reportIncomingProgress(nil)
@@ -1284,38 +1284,51 @@ private final class ConnectionReader {
         let take = min(UInt64(data.count), st.remaining)
         let slice = data.prefix(Int(take))
         if !slice.isEmpty {
-            do {
-                try st.fileHandle.write(contentsOf: slice)
-                st.hasher.update(data: slice)
-                st.receivedInItem += take
-                st.remaining -= take
-                let now = Date()
-                if now.timeIntervalSince(st.lastEmit) >= 0.08 || st.remaining == 0 {
-                    st.lastEmit = now
-                    let totalDone = st.prep.baseCompletedBytes + st.receivedInItem
-                    let elapsed = max(0.05, now.timeIntervalSince(st.prep.transferStart))
-                    engine.reportIncomingProgress(IncomingProgress(
-                        senderName: st.prep.senderName,
-                        currentFile: st.prep.filename,
-                        bytesReceived: Int64(totalDone),
-                        totalBytes: Int64(st.prep.totalTransferBytes),
-                        bytesPerSecond: Double(totalDone) / elapsed,
-                        itemIndex: st.prep.index,
-                        totalItems: st.prep.totalItems
-                    ))
+            let writeOK: Bool = slice.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return true }
+                var offset = 0
+                while offset < raw.count {
+                    let n = Darwin.write(st.fd, base.advanced(by: offset), raw.count - offset)
+                    if n > 0 {
+                        offset += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else {
+                        return false
+                    }
                 }
-            } catch {
-                try? st.fileHandle.close()
+                return true
+            }
+            if !writeOK {
+                Darwin.close(st.fd)
                 try? FileManager.default.removeItem(at: st.prep.stagingURL)
                 activeStream = nil
                 engine.reportIncomingProgress(nil)
                 sendAndMaybeClose(ServerEngine.HTTPResponse.error(500, "Disk write error"), keepAlive: false)
                 return
             }
+            st.hasher.update(data: slice)
+            st.receivedInItem += take
+            st.remaining -= take
+            let now = Date()
+            if now.timeIntervalSince(st.lastEmit) >= 0.08 || st.remaining == 0 {
+                st.lastEmit = now
+                let totalDone = st.prep.baseCompletedBytes + st.receivedInItem
+                let elapsed = max(0.05, now.timeIntervalSince(st.prep.transferStart))
+                engine.reportIncomingProgress(IncomingProgress(
+                    senderName: st.prep.senderName,
+                    currentFile: st.prep.filename,
+                    bytesReceived: Int64(totalDone),
+                    totalBytes: Int64(st.prep.totalTransferBytes),
+                    bytesPerSecond: Double(totalDone) / elapsed,
+                    itemIndex: st.prep.index,
+                    totalItems: st.prep.totalItems
+                ))
+            }
         }
         if st.remaining == 0 {
-            try? st.fileHandle.synchronize()
-            try? st.fileHandle.close()
+            Darwin.fsync(st.fd)
+            Darwin.close(st.fd)
             let sha = Data(st.hasher.finalize()).hexString
             let keepAlive = st.keepAlive
             let prep = st.prep
@@ -1396,15 +1409,15 @@ private final class ConnectionReader {
                         sendAndMaybeClose(.error(400, "Content-Length mismatch"), keepAlive: false)
                         return
                     }
-                    FileManager.default.createFile(atPath: prep.stagingURL.path, contents: nil)
-                    guard let fh = try? FileHandle(forWritingTo: prep.stagingURL) else {
+                    let fd = Darwin.open(prep.stagingURL.path, O_CREAT | O_WRONLY | O_TRUNC, 0o600)
+                    guard fd >= 0 else {
                         sendAndMaybeClose(.error(500, "Could not open staging file"), keepAlive: false)
                         return
                     }
                     let leftover = buffer
                     buffer.removeAll(keepingCapacity: true)
                     if contentLength == 0 {
-                        try? fh.close()
+                        Darwin.close(fd)
                         let sha = Data(SHA256().finalize()).hexString
                         let resp = engine.finishItemUpload(prep: prep, sha256: sha)
                         sendAndMaybeClose(resp, keepAlive: keepAlive)
@@ -1416,7 +1429,7 @@ private final class ConnectionReader {
                     }
                     activeStream = StreamState(
                         prep: prep,
-                        fileHandle: fh,
+                        fd: fd,
                         hasher: SHA256(),
                         receivedInItem: 0,
                         remaining: contentLength,

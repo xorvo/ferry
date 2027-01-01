@@ -20,6 +20,7 @@ struct FerryApp: App {
             .preferredColorScheme(.dark)
             .tint(Color(red: 0.76, green: 0.99, blue: 0.30)) // Ferry Lime #C1FC4C
             .task {
+                Self.cleanupStaleTempFiles()
                 store.reload()
                 server.start()
                 discovery.start()
@@ -44,6 +45,19 @@ struct FerryApp: App {
                     server.refreshBonjour()
                     discovery.refresh()
                     incomingJoinBanner = "Joined fleet \(key.fleetID.prefix(12))"
+                }
+            }
+        }
+    }
+
+    private static func cleanupStaleTempFiles() {
+        Task.detached(priority: .utility) {
+            let tmp = FileManager.default.temporaryDirectory
+            guard let items = try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) else { return }
+            for u in items {
+                let n = u.lastPathComponent
+                if n.hasPrefix("ferry-up-") || n.hasPrefix("ferry-media-") || n.hasPrefix("ferry-photo-") || n.hasPrefix("ferry-share-") {
+                    try? FileManager.default.removeItem(at: u)
                 }
             }
         }

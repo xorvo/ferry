@@ -119,7 +119,9 @@ public final class FerryClient {
         self.fleetKey = fleetKey
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = timeout
-        cfg.timeoutIntervalForResource = 900
+        cfg.timeoutIntervalForResource = 3600
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.waitsForConnectivity = false
         self.session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
     }
@@ -375,7 +377,19 @@ public final class FerryClient {
             do {
                 for (idx, file) in files.enumerated() {
                     if cancelled { throw FerryClientError.cancelled }
-                    let (localSHA, verifiedSize) = try FerryCrypto.sha256File(url: file.url)
+                    onProgress?(TransferProgress(
+                        currentFile: "Preparing \(file.filename)…",
+                        bytesSent: completedBytes,
+                        totalBytes: totalBytes,
+                        bytesPerSecond: 0,
+                        itemIndex: idx,
+                        totalItems: files.count
+                    ))
+                    let fileURL = file.url
+                    let (localSHA, verifiedSize) = try await Task.detached(priority: .userInitiated) {
+                        try FerryCrypto.sha256File(url: fileURL)
+                    }.value
+                    if cancelled { throw FerryClientError.cancelled }
                     let itemPath = "/v2/transfers/\(transferID)/items/\(idx)"
                     var putReq = URLRequest(url: try makeURL(itemPath))
                     putReq.httpMethod = "PUT"

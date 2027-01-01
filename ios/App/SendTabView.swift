@@ -755,9 +755,15 @@ struct SendTabView: View {
     private func sendImportedFiles(_ urls: [URL], to peer: FerryPeer) async {
         isSending = true
         toast = nil
-        progress = nil
+        progress = TransferProgress(
+            currentFile: "Preparing files…",
+            bytesSent: 0,
+            totalBytes: 1,
+            itemIndex: 0,
+            totalItems: urls.count
+        )
         waitingForApprovalOn = nil
-        let client = FerryClient(host: peer.host, port: peer.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 30)
+        let client = FerryClient(host: peer.host, port: peer.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 120)
         activeClient = client
         defer {
             activeClient = nil
@@ -766,23 +772,40 @@ struct SendTabView: View {
             waitingForApprovalOn = nil
         }
 
+        var scopedURLs: [URL] = []
         var tempCopies: [URL] = []
         defer {
             for u in tempCopies { try? FileManager.default.removeItem(at: u) }
+            for u in scopedURLs { u.stopAccessingSecurityScopedResource() }
         }
 
         do {
+            // Stream directly from security-scoped URLs whenever readable (zero disk copy!),
+            // falling back to a background copy only if needed (e.g., iCloud placeholder).
             var uploads: [FerryUploadFile] = []
             for url in urls {
-                let accessed = url.startAccessingSecurityScopedResource()
-                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                if Task.isCancelled { throw FerryClientError.cancelled }
+                if url.startAccessingSecurityScopedResource() {
+                    scopedURLs.append(url)
+                }
                 let name = url.lastPathComponent
-                let dst = FileManager.default.temporaryDirectory.appendingPathComponent("ferry-up-\(UUID().uuidString)-\(name)")
-                try FileManager.default.copyItem(at: url, to: dst)
-                tempCopies.append(dst)
-                let attrs = try FileManager.default.attributesOfItem(atPath: dst.path)
+                let testFD = open(url.path, O_RDONLY)
+                let uploadURL: URL
+                if testFD >= 0 {
+                    close(testFD)
+                    uploadURL = url
+                } else {
+                    let dst = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("ferry-up-\(UUID().uuidString)-\(name)")
+                    try await Task.detached(priority: .userInitiated) {
+                        try FileManager.default.copyItem(at: url, to: dst)
+                    }.value
+                    tempCopies.append(dst)
+                    uploadURL = dst
+                }
+                let attrs = try FileManager.default.attributesOfItem(atPath: uploadURL.path)
                 let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-                uploads.append(FerryUploadFile(url: dst, filename: name, size: size))
+                uploads.append(FerryUploadFile(url: uploadURL, filename: name, size: size))
             }
 
             let res = try await client.sendFiles(
@@ -821,9 +844,15 @@ struct SendTabView: View {
     private func sendSelectedPhotos(_ items: [PhotosPickerItem], to peer: FerryPeer) async {
         isSending = true
         toast = nil
-        progress = nil
+        progress = TransferProgress(
+            currentFile: "Preparing media…",
+            bytesSent: 0,
+            totalBytes: 1,
+            itemIndex: 0,
+            totalItems: items.count
+        )
         waitingForApprovalOn = nil
-        let client = FerryClient(host: peer.host, port: peer.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 30)
+        let client = FerryClient(host: peer.host, port: peer.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 120)
         activeClient = client
         defer {
             activeClient = nil

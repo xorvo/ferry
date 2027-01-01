@@ -40,6 +40,8 @@ private struct ShareExtensionView: View {
     @StateObject private var discovery = FerryDiscovery(store: FerryStore.shared)
 
     @State private var stagedFiles: [FerryUploadFile] = []
+    @State private var tempURLsToDelete: [URL] = []
+    @State private var scopedURLsToRelease: [URL] = []
     @State private var sharedText: String?
     @State private var previewImage: UIImage?
     @State private var isPreparing = true
@@ -397,17 +399,19 @@ private struct ShareExtensionView: View {
             for provider in item.attachments ?? [] {
                 if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
                    let url = await loadURL(provider, typeID: UTType.fileURL.identifier) {
-                    if let f = copyToTemp(url: url) { files.append(f) }
+                    if let f = await stageOrAccessFile(url: url) { files.append(f) }
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier),
                           let url = await loadFileRepresentation(provider, typeID: UTType.movie.identifier, fallbackExt: "mov") {
+                    tempURLsToDelete.append(url)
                     if let f = wrapTemp(url: url) { files.append(f) }
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
                           let url = await loadFileRepresentation(provider, typeID: UTType.image.identifier, fallbackExt: "jpg") {
+                    tempURLsToDelete.append(url)
                     if let f = wrapTemp(url: url) { files.append(f) }
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
                           let url = await loadURL(provider, typeID: UTType.url.identifier) {
                     if url.isFileURL {
-                        if let f = copyToTemp(url: url) { files.append(f) }
+                        if let f = await stageOrAccessFile(url: url) { files.append(f) }
                     } else {
                         textParts.append(url.absoluteString)
                     }
@@ -442,7 +446,7 @@ private struct ShareExtensionView: View {
         isSending = true
         errorText = nil
         waitingForApprovalOn = nil
-        let client = FerryClient(host: peer.host, port: peer.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 30)
+        let client = FerryClient(host: peer.host, port: peer.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 120)
         activeClient = client
         defer {
             activeClient = nil
@@ -491,17 +495,33 @@ private struct ShareExtensionView: View {
     }
 
     private func cleanup() {
-        for f in stagedFiles {
-            try? FileManager.default.removeItem(at: f.url)
+        for u in tempURLsToDelete {
+            try? FileManager.default.removeItem(at: u)
         }
+        tempURLsToDelete.removeAll()
+        for u in scopedURLsToRelease {
+            u.stopAccessingSecurityScopedResource()
+        }
+        scopedURLsToRelease.removeAll()
     }
 
-    private func copyToTemp(url: URL) -> FerryUploadFile? {
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+    private func stageOrAccessFile(url: URL) async -> FerryUploadFile? {
+        if url.startAccessingSecurityScopedResource() {
+            scopedURLsToRelease.append(url)
+        }
         let name = url.lastPathComponent
-        let dst = FileManager.default.temporaryDirectory.appendingPathComponent("ferry-share-\(UUID().uuidString)-\(name)")
-        guard (try? FileManager.default.copyItem(at: url, to: dst)) != nil else { return nil }
+        let fd = open(url.path, O_RDONLY)
+        if fd >= 0 {
+            close(fd)
+            return wrapTemp(url: url, overrideName: name)
+        }
+        let dst = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ferry-share-\(UUID().uuidString)-\(name)")
+        let copied = await Task.detached(priority: .userInitiated) {
+            (try? FileManager.default.copyItem(at: url, to: dst)) != nil
+        }.value
+        guard copied else { return nil }
+        tempURLsToDelete.append(dst)
         return wrapTemp(url: dst, overrideName: name)
     }
 

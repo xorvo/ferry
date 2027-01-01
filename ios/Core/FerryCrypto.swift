@@ -206,16 +206,44 @@ public enum FerryCrypto {
         Data(SHA256.hash(data: data)).hexString
     }
 
+    /// Streams a file through SHA-256 using POSIX read() into a single reused 64 KiB buffer
+    /// (zero Objective-C/autorelease allocations; constant O(1) RAM for multi-GB files).
     public static func sha256File(url: URL) throws -> (hex: String, size: UInt64) {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else {
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(errno),
+                userInfo: [NSLocalizedDescriptionKey: "Cannot open \(url.lastPathComponent) for reading"]
+            )
+        }
+        defer { close(fd) }
+
         var hasher = SHA256()
         var total: UInt64 = 0
+        let bufSize = 64 * 1024
+        var buffer = [UInt8](repeating: 0, count: bufSize)
+
         while true {
-            let chunk = try handle.read(upToCount: 64 * 1024) ?? Data()
-            if chunk.isEmpty { break }
-            hasher.update(data: chunk)
-            total += UInt64(chunk.count)
+            let n = buffer.withUnsafeMutableBytes { raw -> Int in
+                Darwin.read(fd, raw.baseAddress, bufSize)
+            }
+            if n > 0 {
+                buffer.withUnsafeBytes { raw in
+                    hasher.update(bufferPointer: UnsafeRawBufferPointer(start: raw.baseAddress, count: n))
+                }
+                total += UInt64(n)
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(errno),
+                    userInfo: [NSLocalizedDescriptionKey: "Error reading \(url.lastPathComponent)"]
+                )
+            }
         }
         return (Data(hasher.finalize()).hexString, total)
     }
