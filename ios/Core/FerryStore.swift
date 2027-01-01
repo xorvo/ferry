@@ -17,6 +17,8 @@ public final class FerryStore: ObservableObject {
         public var cachedPeers: [String: CachedPeer]
         public var manualHosts: [String] // e.g. ["100.65.53.24:7337"]
         public var received: [ReceivedRecord]
+        public var lastPeerID: String?
+        public var preferredDestinations: [String: FerryDestination]?
     }
 
     @Published public private(set) var state: State
@@ -59,7 +61,9 @@ public final class FerryStore: ObservableObject {
                 blockedDevices: [],
                 cachedPeers: [:],
                 manualHosts: [],
-                received: []
+                received: [],
+                lastPeerID: nil,
+                preferredDestinations: [:]
             )
             saveLocked()
         }
@@ -103,6 +107,22 @@ public final class FerryStore: ObservableObject {
 
     public func setPolicy(_ policy: FerryPolicy) {
         mutate { $0.policy = policy }
+    }
+
+    public func setLastPeerID(_ id: String?) {
+        mutate { $0.lastPeerID = id }
+    }
+
+    public func preferredDestination(for deviceID: String) -> FerryDestination {
+        state.preferredDestinations?[deviceID] ?? .inbox
+    }
+
+    public func setPreferredDestination(_ dest: FerryDestination, for deviceID: String) {
+        mutate { st in
+            var map = st.preferredDestinations ?? [:]
+            map[deviceID] = dest
+            st.preferredDestinations = map
+        }
     }
 
     public func addManualHost(_ raw: String) {
@@ -170,6 +190,47 @@ public final class FerryStore: ObservableObject {
         mutate { st in
             st.received.removeAll { $0.id == id }
         }
+    }
+
+    /// Moves a temporary received file/folder into permanent Inbox so it won't expire.
+    @discardableResult
+    public func keepTemporaryRecord(id: String) -> Bool {
+        guard let idx = state.received.firstIndex(where: { $0.id == id }),
+              state.received[idx].isTemporary else { return false }
+        let rec = state.received[idx]
+        var newRelPath = rec.relativePath
+        if let rel = rec.relativePath {
+            let src = Self.documentsDirectory.appendingPathComponent(rel)
+            let fm = FileManager.default
+            if fm.fileExists(atPath: src.path) {
+                let inbox = Self.inboxDirectory
+                let baseName = src.lastPathComponent
+                var dest = inbox.appendingPathComponent(baseName)
+                for attempt in 0..<10_000 {
+                    let cand = rec.kind == "folder"
+                        ? (attempt == 0 ? baseName : "\(baseName) (\(attempt + 1))")
+                        : FerryValidation.dedupName(baseName, attempt: attempt)
+                    let url = inbox.appendingPathComponent(cand)
+                    if !fm.fileExists(atPath: url.path) {
+                        dest = url
+                        break
+                    }
+                }
+                do {
+                    try fm.moveItem(at: src, to: dest)
+                    newRelPath = "Inbox/\(dest.lastPathComponent)"
+                } catch {
+                    return false
+                }
+            }
+        }
+        mutate { st in
+            guard let i = st.received.firstIndex(where: { $0.id == id }) else { return }
+            st.received[i].isTemporary = false
+            st.received[i].expiresAt = nil
+            st.received[i].relativePath = newRelPath
+        }
+        return true
     }
 
     public func sweepExpiredTemporary() {

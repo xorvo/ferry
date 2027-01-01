@@ -15,6 +15,8 @@ public final class FerryServer: ObservableObject {
     @Published public private(set) var statusMessage: String = "Stopped"
     @Published public private(set) var lastError: String?
     @Published public private(set) var pendingOffers: [PendingIncomingOffer] = []
+    @Published public private(set) var incomingTransfer: IncomingProgress?
+    @Published public private(set) var lastArrival: ReceivedRecord?
 
     private let store: FerryStore
     private var listener: NWListener?
@@ -34,11 +36,25 @@ public final class FerryServer: ObservableObject {
         do {
             let tlsID = try X509IdentityManager.loadOrCreate(deviceID: store.deviceID)
             self.certFP = tlsID.certFP
-            engine.configure(store: store, certFP: tlsID.certFP) { [weak self] offers in
-                Task { @MainActor [weak self] in
-                    self?.pendingOffers = offers
+            engine.configure(
+                store: store,
+                certFP: tlsID.certFP,
+                onPendingChanged: { [weak self] offers in
+                    Task { @MainActor [weak self] in
+                        self?.pendingOffers = offers
+                    }
+                },
+                onIncomingProgress: { [weak self] prog in
+                    Task { @MainActor [weak self] in
+                        self?.incomingTransfer = prog
+                    }
+                },
+                onArrival: { [weak self] rec in
+                    Task { @MainActor [weak self] in
+                        self?.lastArrival = rec
+                    }
                 }
-            }
+            )
 
             let tlsOptions = NWProtocolTLS.Options()
             if let secID = sec_identity_create(tlsID.identity) {
@@ -200,6 +216,8 @@ private final class ServerEngine {
     private weak var store: FerryStore?
     private var certFP: String = ""
     private var onPendingChanged: (([PendingIncomingOffer]) -> Void)?
+    private var onIncomingProgress: ((IncomingProgress?) -> Void)?
+    private var onArrival: ((ReceivedRecord) -> Void)?
 
     private struct StagedSlot {
         let requested: String
@@ -217,6 +235,8 @@ private final class ServerEngine {
         let destDir: URL
         let stagingDir: URL?
         var slots: [StagedSlot]
+        let totalBytes: UInt64
+        var completedBytes: UInt64
         let created: Date
     }
 
@@ -255,12 +275,34 @@ private final class ServerEngine {
     private var pendingOffers: [String: PendingOfferEntry] = [:]
     private var invite: ActiveInvite?
 
-    func configure(store: FerryStore, certFP: String, onPendingChanged: @escaping ([PendingIncomingOffer]) -> Void) {
+    func configure(
+        store: FerryStore,
+        certFP: String,
+        onPendingChanged: @escaping ([PendingIncomingOffer]) -> Void,
+        onIncomingProgress: @escaping (IncomingProgress?) -> Void,
+        onArrival: @escaping (ReceivedRecord) -> Void
+    ) {
         lock.lock()
         self.store = store
         self.certFP = certFP
         self.onPendingChanged = onPendingChanged
+        self.onIncomingProgress = onIncomingProgress
+        self.onArrival = onArrival
         lock.unlock()
+    }
+
+    func reportIncomingProgress(_ prog: IncomingProgress?) {
+        lock.lock()
+        let cb = onIncomingProgress
+        lock.unlock()
+        cb?(prog)
+    }
+
+    private func reportArrival(_ rec: ReceivedRecord) {
+        lock.lock()
+        let cb = onArrival
+        lock.unlock()
+        cb?(rec)
     }
 
     private func notifyPendingChangedLocked() {
@@ -471,7 +513,13 @@ private final class ServerEngine {
     struct UploadPrep {
         let transferID: String
         let index: Int
+        let totalItems: Int
+        let senderName: String
+        let filename: String
         let expectedSize: UInt64
+        let baseCompletedBytes: UInt64
+        let totalTransferBytes: UInt64
+        let transferStart: Date
         let stagingURL: URL
     }
 
@@ -514,7 +562,13 @@ private final class ServerEngine {
         return .success(UploadPrep(
             transferID: transferID,
             index: idx,
+            totalItems: transfer.slots.count,
+            senderName: transfer.senderName,
+            filename: slot.requested,
             expectedSize: slot.expectedSize,
+            baseCompletedBytes: transfer.completedBytes,
+            totalTransferBytes: transfer.totalBytes,
+            transferStart: transfer.created,
             stagingURL: stagingURL
         ))
     }
@@ -528,6 +582,7 @@ private final class ServerEngine {
         }
         transfer.slots[prep.index].stagedURL = prep.stagingURL
         transfer.slots[prep.index].sha256 = sha256
+        transfer.completedBytes += prep.expectedSize
         transfers[prep.transferID] = transfer
         return .json(200, ItemUploadResponse(index: prep.index, size: prep.expectedSize, sha256: sha256))
     }
@@ -786,7 +841,7 @@ private final class ServerEngine {
                     relPath = "\(isTemp ? "Temporary" : "Inbox")/\(finalURL.lastPathComponent)"
                 }
             }
-            store.addReceived(ReceivedRecord(
+            let rec = ReceivedRecord(
                 id: FerryCrypto.randomHex(8),
                 timestamp: Date(),
                 senderName: offer.senderName,
@@ -797,7 +852,9 @@ private final class ServerEngine {
                 size: UInt64(text.utf8.count),
                 isTemporary: isTemp,
                 expiresAt: expiresAt
-            ))
+            )
+            store.addReceived(rec)
+            reportArrival(rec)
             return .json(200, OfferResponse(
                 status: "completed",
                 transferID: nil,
@@ -820,6 +877,7 @@ private final class ServerEngine {
                 slots.append(StagedSlot(requested: item.path, expectedSize: item.size, stagedURL: nil, sha256: nil))
             }
             let tok = FerryCrypto.randomHex(16)
+            let totalBytes = slots.reduce(UInt64(0)) { $0 + $1.expectedSize }
             lock.lock()
             transfers[tid] = ActiveTransfer(
                 uploadToken: tok,
@@ -830,6 +888,8 @@ private final class ServerEngine {
                 destDir: destDir,
                 stagingDir: nil,
                 slots: slots,
+                totalBytes: totalBytes,
+                completedBytes: 0,
                 created: Date()
             )
             lock.unlock()
@@ -873,6 +933,7 @@ private final class ServerEngine {
                 }
                 slots.append(StagedSlot(requested: item.path, expectedSize: item.size, stagedURL: nil, sha256: nil))
             }
+            let totalBytes = slots.reduce(UInt64(0)) { $0 + $1.expectedSize }
             lock.lock()
             transfers[tid] = ActiveTransfer(
                 uploadToken: tok,
@@ -883,6 +944,8 @@ private final class ServerEngine {
                 destDir: destDir,
                 stagingDir: stagingDir,
                 slots: slots,
+                totalBytes: totalBytes,
+                completedBytes: 0,
                 created: Date()
             )
             lock.unlock()
@@ -934,9 +997,11 @@ private final class ServerEngine {
 
         if transfer.kind == .files {
             var saved: [SavedItem] = []
+            var lastRec: ReceivedRecord?
             for slot in transfer.slots {
                 guard let staged = slot.stagedURL, let sha = slot.sha256 else { continue }
                 guard let finalURL = try? moveDedup(from: staged, into: transfer.destDir, requested: slot.requested) else {
+                    reportIncomingProgress(nil)
                     return .error(500, "Commit failed for \(slot.requested)")
                 }
                 let finalName = finalURL.lastPathComponent
@@ -947,7 +1012,7 @@ private final class ServerEngine {
                     sha256: sha,
                     expires: expiresAt
                 ))
-                store.addReceived(ReceivedRecord(
+                let rec = ReceivedRecord(
                     id: FerryCrypto.randomHex(8),
                     timestamp: Date(),
                     senderName: transfer.senderName,
@@ -958,12 +1023,17 @@ private final class ServerEngine {
                     size: slot.expectedSize,
                     isTemporary: isTemp,
                     expiresAt: expiresAt
-                ))
+                )
+                store.addReceived(rec)
+                lastRec = rec
             }
+            reportIncomingProgress(nil)
+            if let lastRec { reportArrival(lastRec) }
             return .json(200, CommitResponse(status: "committed", saved: saved))
         } else if transfer.kind == .folder, let stagingDir = transfer.stagingDir, let rootName = transfer.rootName {
             guard let finalRootURL = try? moveDedupFolder(from: stagingDir, into: transfer.destDir, rootName: rootName) else {
                 try? FileManager.default.removeItem(at: stagingDir)
+                reportIncomingProgress(nil)
                 return .error(500, "Folder commit failed")
             }
             let finalRoot = finalRootURL.lastPathComponent
@@ -977,7 +1047,7 @@ private final class ServerEngine {
                     expires: expiresAt
                 )
             }
-            store.addReceived(ReceivedRecord(
+            let rec = ReceivedRecord(
                 id: FerryCrypto.randomHex(8),
                 timestamp: Date(),
                 senderName: transfer.senderName,
@@ -988,7 +1058,10 @@ private final class ServerEngine {
                 size: totalSize,
                 isTemporary: isTemp,
                 expiresAt: expiresAt
-            ))
+            )
+            store.addReceived(rec)
+            reportIncomingProgress(nil)
+            reportArrival(rec)
             return .json(200, CommitResponse(status: "committed", saved: saved))
         }
 
@@ -1009,6 +1082,7 @@ private final class ServerEngine {
         transfers.removeValue(forKey: transferID)
         lock.unlock()
         cleanup(transfer)
+        reportIncomingProgress(nil)
         return .json(200, ["status": "cancelled"])
     }
 
@@ -1154,7 +1228,9 @@ private final class ConnectionReader {
         let prep: ServerEngine.UploadPrep
         let fileHandle: FileHandle
         var hasher: SHA256
+        var receivedInItem: UInt64
         var remaining: UInt64
+        var lastEmit: Date
         let keepAlive: Bool
     }
 
@@ -1190,6 +1266,7 @@ private final class ConnectionReader {
             try? st.fileHandle.close()
             try? FileManager.default.removeItem(at: st.prep.stagingURL)
             activeStream = nil
+            engine.reportIncomingProgress(nil)
         }
     }
 
@@ -1210,11 +1287,28 @@ private final class ConnectionReader {
             do {
                 try st.fileHandle.write(contentsOf: slice)
                 st.hasher.update(data: slice)
+                st.receivedInItem += take
                 st.remaining -= take
+                let now = Date()
+                if now.timeIntervalSince(st.lastEmit) >= 0.08 || st.remaining == 0 {
+                    st.lastEmit = now
+                    let totalDone = st.prep.baseCompletedBytes + st.receivedInItem
+                    let elapsed = max(0.05, now.timeIntervalSince(st.prep.transferStart))
+                    engine.reportIncomingProgress(IncomingProgress(
+                        senderName: st.prep.senderName,
+                        currentFile: st.prep.filename,
+                        bytesReceived: Int64(totalDone),
+                        totalBytes: Int64(st.prep.totalTransferBytes),
+                        bytesPerSecond: Double(totalDone) / elapsed,
+                        itemIndex: st.prep.index,
+                        totalItems: st.prep.totalItems
+                    ))
+                }
             } catch {
                 try? st.fileHandle.close()
                 try? FileManager.default.removeItem(at: st.prep.stagingURL)
                 activeStream = nil
+                engine.reportIncomingProgress(nil)
                 sendAndMaybeClose(ServerEngine.HTTPResponse.error(500, "Disk write error"), keepAlive: false)
                 return
             }
@@ -1324,7 +1418,9 @@ private final class ConnectionReader {
                         prep: prep,
                         fileHandle: fh,
                         hasher: SHA256(),
+                        receivedInItem: 0,
                         remaining: contentLength,
+                        lastEmit: Date.distantPast,
                         keepAlive: keepAlive
                     )
                     if !leftover.isEmpty {

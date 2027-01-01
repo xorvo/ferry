@@ -18,16 +18,27 @@ public enum FerryPolicy: String, Codable, CaseIterable, Identifiable {
     public var displayName: String {
         switch self {
         case .ask: return "Ask (Auto-accept My Devices)"
-        case .fleetOnly: return "Paired Devices Only"
-        case .open: return "Open (LAN / Tailscale)"
+        case .fleetOnly: return "My Devices Only"
+        case .open: return "Everyone on Network"
         }
     }
 
     public var shortName: String {
         switch self {
         case .ask: return "Ask"
-        case .fleetOnly: return "Paired Only"
+        case .fleetOnly: return "My Devices"
         case .open: return "Open"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .ask:
+            return "Your paired devices send automatically. Unpaired devices prompt you to Accept or Accept & Trust."
+        case .fleetOnly:
+            return "Only your paired devices can send to this iPhone. Unpaired devices are ignored."
+        case .open:
+            return "Any device on your LAN or Tailscale can send files without prompting."
         }
     }
 }
@@ -84,6 +95,14 @@ public enum FerryLifetime: String, Codable, CaseIterable, Identifiable {
         }
     }
 
+    public var chipLabel: String {
+        switch self {
+        case .quarter: return "15m"
+        case .hour: return "1h"
+        case .day: return "24h"
+        }
+    }
+
     public var seconds: UInt64 {
         switch self {
         case .quarter: return 900
@@ -103,6 +122,13 @@ public enum FerryDestination: Equatable, Hashable, Codable {
         switch self {
         case .folder(let name): return name
         case .temporary(let lt): return lt.label
+        }
+    }
+
+    public var chipLabel: String {
+        switch self {
+        case .folder(let name): return name
+        case .temporary(let lt): return lt.chipLabel
         }
     }
 
@@ -464,12 +490,64 @@ public struct TransferProgress: Equatable {
     public let currentFile: String
     public let bytesSent: Int64
     public let totalBytes: Int64
+    public let bytesPerSecond: Double
+    public let itemIndex: Int
+    public let totalItems: Int
+
+    public init(
+        currentFile: String,
+        bytesSent: Int64,
+        totalBytes: Int64,
+        bytesPerSecond: Double = 0,
+        itemIndex: Int,
+        totalItems: Int
+    ) {
+        self.currentFile = currentFile
+        self.bytesSent = bytesSent
+        self.totalBytes = totalBytes
+        self.bytesPerSecond = bytesPerSecond
+        self.itemIndex = itemIndex
+        self.totalItems = totalItems
+    }
+
+    public var fraction: Double {
+        guard totalBytes > 0 else { return 1.0 }
+        return min(1.0, max(0.0, Double(bytesSent) / Double(totalBytes)))
+    }
+
+    public var etaText: String? {
+        guard bytesPerSecond > 1024, bytesSent < totalBytes else { return nil }
+        let rem = Double(totalBytes - bytesSent) / bytesPerSecond
+        if rem < 1 { return "<1s left" }
+        if rem < 60 { return "\(Int(rem.rounded()))s left" }
+        let m = Int(rem) / 60
+        let s = Int(rem) % 60
+        return "\(m)m \(s)s left"
+    }
+
+    public var speedText: String? {
+        guard bytesPerSecond > 1024 else { return nil }
+        return "\(FerryValidation.humanBytes(UInt64(bytesPerSecond)))/s"
+    }
+}
+
+public struct IncomingProgress: Equatable {
+    public let senderName: String
+    public let currentFile: String
+    public let bytesReceived: Int64
+    public let totalBytes: Int64
+    public let bytesPerSecond: Double
     public let itemIndex: Int
     public let totalItems: Int
 
     public var fraction: Double {
         guard totalBytes > 0 else { return 1.0 }
-        return min(1.0, max(0.0, Double(bytesSent) / Double(totalBytes)))
+        return min(1.0, max(0.0, Double(bytesReceived) / Double(totalBytes)))
+    }
+
+    public var speedText: String? {
+        guard bytesPerSecond > 1024 else { return nil }
+        return "\(FerryValidation.humanBytes(UInt64(bytesPerSecond)))/s"
     }
 }
 
@@ -479,11 +557,53 @@ public struct ReceivedRecord: Identifiable, Codable, Equatable {
     public let senderName: String
     public let kind: String // "file" | "folder" | "text"
     public let title: String
-    public let relativePath: String? // relative to Ferry Documents dir
+    public var relativePath: String? // relative to Ferry Documents dir
     public let textContent: String?
     public let size: UInt64
-    public let isTemporary: Bool
-    public let expiresAt: UInt64?
+    public var isTemporary: Bool
+    public var expiresAt: UInt64?
+
+    public var fullURL: URL? {
+        guard let rel = relativePath,
+              let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return docs.appendingPathComponent(rel)
+    }
+
+    public var isImage: Bool {
+        guard kind == "file", let ext = fullURL?.pathExtension.lowercased() else { return false }
+        return ["jpg", "jpeg", "png", "heic", "heif", "gif", "webp", "bmp", "tiff"].contains(ext)
+    }
+
+    public var isVideo: Bool {
+        guard kind == "file", let ext = fullURL?.pathExtension.lowercased() else { return false }
+        return ["mov", "mp4", "m4v"].contains(ext)
+    }
+
+    public var isMedia: Bool { isImage || isVideo }
+
+    public var detectedURL: URL? {
+        guard let text = textContent?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty,
+              !text.contains("\n"),
+              let url = URL(string: text),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              url.host != nil else { return nil }
+        return url
+    }
+
+    public func remainingExpiryLabel(now: Date = Date()) -> String? {
+        guard isTemporary, let exp = expiresAt else { return nil }
+        let rem = Int64(exp) - Int64(now.timeIntervalSince1970)
+        if rem <= 0 { return "Expiring…" }
+        if rem < 60 { return "\(rem)s left" }
+        if rem < 3600 { return "\(rem / 60)m left" }
+        let h = rem / 3600
+        let m = (rem % 3600) / 60
+        return m > 0 ? "\(h)h \(m)m left" : "\(h)h left"
+    }
 }
 
 public enum FerryValidation {

@@ -1,0 +1,1026 @@
+import PhotosUI
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// Zero-RAM file-backed Transferable for PhotosPicker so 4K videos and RAW images
+/// stream directly from disk without ever loading into memory.
+struct FerryPickedMedia: Transferable {
+    let fileURL: URL
+    let filename: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            try Self.copyToTemp(received.file, fallbackExt: "mov")
+        }
+        FileRepresentation(importedContentType: .image) { received in
+            try Self.copyToTemp(received.file, fallbackExt: "jpg")
+        }
+        FileRepresentation(importedContentType: .item) { received in
+            try Self.copyToTemp(received.file, fallbackExt: "bin")
+        }
+    }
+
+    private static func copyToTemp(_ src: URL, fallbackExt: String) throws -> FerryPickedMedia {
+        let original = src.lastPathComponent
+        let ext = src.pathExtension.isEmpty ? fallbackExt : src.pathExtension
+        let name: String
+        if !original.isEmpty && FerryValidation.isValidFilename(original) {
+            name = original
+        } else {
+            name = "IMG_\(Int(Date().timeIntervalSince1970)).\(ext)"
+        }
+        let dst = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ferry-media-\(UUID().uuidString)-\(name)")
+        try FileManager.default.copyItem(at: src, to: dst)
+        return FerryPickedMedia(fileURL: dst, filename: name)
+    }
+}
+
+struct SendTabView: View {
+    @ObservedObject var store: FerryStore
+    @ObservedObject var discovery: FerryDiscovery
+    @ObservedObject var server: FerryServer
+    let onOpenPairQR: () -> Void
+    let onOpenPairPIN: (FerryPeer?) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var selectedPeerID: String?
+    @State private var destination: FerryDestination = .inbox
+    @State private var photoItems: [PhotosPickerItem] = []
+    @State private var showFileImporter = false
+    @State private var showTextSheet = false
+    @State private var showAddHost = false
+    @State private var textDraft = ""
+    @State private var saveTextAsFile = false
+
+    @State private var isSending = false
+    @State private var activeClient: FerryClient?
+    @State private var activeSendTask: Task<Void, Never>?
+    @State private var waitingForApprovalOn: String?
+    @State private var progress: TransferProgress?
+    @State private var toast: FerryToast?
+
+    private var myDevices: [FerryPeer] {
+        discovery.peers.filter(\.fleetVerified)
+    }
+
+    private var nearbyPeers: [FerryPeer] {
+        discovery.peers.filter { !$0.fleetVerified && $0.online }
+    }
+
+    private var onlinePeers: [FerryPeer] {
+        discovery.peers.filter(\.online)
+    }
+
+    private var selectedPeer: FerryPeer? {
+        if let id = selectedPeerID, let found = onlinePeers.first(where: { $0.deviceID == id }) {
+            return found
+        }
+        if let last = store.state.lastPeerID, let found = onlinePeers.first(where: { $0.deviceID == last }) {
+            return found
+        }
+        return onlinePeers.first(where: \.canSend) ?? onlinePeers.first
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if let waiting = waitingForApprovalOn {
+                        waitingApprovalCard(peerName: waiting)
+                            .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                    }
+
+                    if let prog = progress {
+                        FerryProgressCard(
+                            title: prog.totalItems > 1
+                                ? "Sending \(prog.itemIndex + 1) of \(prog.totalItems)"
+                                : "Sending",
+                            subtitle: prog.currentFile,
+                            fraction: prog.fraction,
+                            detailLeft: "\(FerryValidation.humanBytes(UInt64(max(0, prog.bytesSent)))) / \(FerryValidation.humanBytes(UInt64(max(0, prog.totalBytes))))",
+                            detailRight: [prog.speedText, prog.etaText].compactMap { $0 }.joined(separator: " · "),
+                            onCancel: cancelActiveTransfer
+                        )
+                        .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                    }
+
+                    devicesSection
+
+                    if let peer = selectedPeer {
+                        if peer.accessState == .locked {
+                            lockedPeerCard(peer)
+                                .transition(.opacity)
+                        } else {
+                            destinationStrip(for: peer)
+                            sendActionGrid(for: peer)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 28)
+                .animation(reduceMotion ? .easeOut(duration: 0.16) : FerryTheme.uiSpring, value: selectedPeer?.id)
+                .animation(reduceMotion ? .easeOut(duration: 0.16) : FerryTheme.uiSpring, value: waitingForApprovalOn)
+                .animation(reduceMotion ? .easeOut(duration: 0.16) : FerryTheme.uiSpring, value: progress != nil)
+            }
+            .background(FerryTheme.canvas.ignoresSafeArea())
+            .refreshable {
+                FerryHaptics.tap()
+                discovery.refresh()
+                try? await Task.sleep(nanoseconds: 450_000_000)
+            }
+            .overlay(alignment: .top) {
+                if let toast {
+                    FerryToastView(toast: toast) {
+                        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : FerryTheme.gestureSpring) {
+                            self.toast = nil
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 6)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .top).combined(with: .opacity)
+                    )
+                }
+            }
+            .animation(reduceMotion ? .easeOut(duration: 0.16) : FerryTheme.gestureSpring, value: toast)
+            .navigationTitle("Ferry")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack(spacing: 12) {
+                        Button {
+                            FerryHaptics.tap()
+                            showAddHost = true
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.body.weight(.semibold))
+                        }
+                        .accessibilityLabel("Add LAN or Tailscale IP")
+
+                        Button {
+                            FerryHaptics.tap()
+                            discovery.refresh()
+                        } label: {
+                            if discovery.isScanning {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                        }
+                        .accessibilityLabel("Refresh devices")
+                    }
+                }
+            }
+            .onChange(of: selectedPeer?.id) { _, newID in
+                guard let peer = selectedPeer, newID != nil else { return }
+                let pref = store.preferredDestination(for: peer.deviceID)
+                destination = peer.options.contains(pref) ? pref : .inbox
+            }
+            .onChange(of: photoItems) { _, items in
+                guard !items.isEmpty, let peer = selectedPeer else { return }
+                let picked = items
+                photoItems = []
+                launchSendTask { await sendSelectedPhotos(picked, to: peer) }
+            }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: [.item],
+                allowsMultipleSelection: true
+            ) { result in
+                guard let peer = selectedPeer else { return }
+                switch result {
+                case .success(let urls):
+                    launchSendTask { await sendImportedFiles(urls, to: peer) }
+                case .failure(let err):
+                    showError(err.localizedDescription)
+                }
+            }
+            .sheet(isPresented: $showTextSheet) {
+                SendTextSheet(
+                    peerName: selectedPeer?.name ?? "Device",
+                    text: $textDraft,
+                    saveAsFile: $saveTextAsFile
+                ) { text, save in
+                    if let peer = selectedPeer {
+                        launchSendTask { await sendTextPayload(text, save: save, to: peer) }
+                    }
+                }
+                .presentationDetents([.medium, .large])
+            }
+            .sheet(isPresented: $showAddHost) {
+                AddHostSheet(store: store, discovery: discovery) { msg in
+                    showSuccess(msg)
+                }
+                .presentationDetents([.medium])
+            }
+        }
+    }
+
+    // MARK: - Sections
+
+    @ViewBuilder
+    private var devicesSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if discovery.peers.isEmpty {
+                emptyDiscoveryCard
+            } else {
+                if !myDevices.isEmpty {
+                    sectionLabel("My Devices", trailing: "\(myDevices.filter(\.online).count) online")
+                    VStack(spacing: 8) {
+                        ForEach(myDevices) { peer in
+                            deviceCard(peer)
+                        }
+                    }
+                }
+
+                if !nearbyPeers.isEmpty {
+                    sectionLabel(
+                        myDevices.isEmpty ? "Nearby Devices" : "Nearby",
+                        trailing: myDevices.isEmpty ? "Tap to pair or send" : nil
+                    )
+                    .padding(.top, myDevices.isEmpty ? 0 : 4)
+                    VStack(spacing: 8) {
+                        ForEach(nearbyPeers) { peer in
+                            deviceCard(peer)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func sectionLabel(_ title: String, trailing: String? = nil) -> some View {
+        HStack {
+            Text(title.uppercased())
+                .font(.caption.weight(.semibold))
+                .tracking(0.6)
+                .foregroundStyle(FerryTheme.sub)
+            Spacer()
+            if let trailing {
+                Text(trailing)
+                    .font(.caption2)
+                    .foregroundStyle(FerryTheme.sub.opacity(0.85))
+            }
+        }
+        .padding(.horizontal, 4)
+    }
+
+    private var emptyDiscoveryCard: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill(FerryTheme.lime.opacity(0.10))
+                    .frame(width: 56, height: 56)
+                if discovery.isScanning {
+                    ProgressView().tint(FerryTheme.lime)
+                } else {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.title2)
+                        .foregroundStyle(FerryTheme.lime)
+                }
+            }
+
+            VStack(spacing: 4) {
+                Text(discovery.isScanning ? "Searching LAN & Tailscale…" : "No Ferry Devices Found")
+                    .font(.headline)
+                    .foregroundStyle(FerryTheme.ink)
+                Text("Ensure Ferry is running on your Mac or Linux computer on the same Wi-Fi, or add its Tailscale IP.")
+                    .font(.caption)
+                    .foregroundStyle(FerryTheme.sub)
+                    .multilineTextAlignment(.center)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    FerryHaptics.tap()
+                    discovery.refresh()
+                } label: {
+                    Label("Scan Again", systemImage: "arrow.clockwise")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(Color.white.opacity(0.08), in: Capsule())
+                }
+                .buttonStyle(FerryPressButtonStyle())
+
+                Button {
+                    FerryHaptics.tap()
+                    showAddHost = true
+                } label: {
+                    Label("Add Tailscale IP", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(FerryTheme.lime, in: Capsule())
+                }
+                .buttonStyle(FerryPressButtonStyle())
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 26)
+        .padding(.horizontal, 20)
+        .background(FerryTheme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(FerryTheme.hairline, lineWidth: 1)
+        )
+    }
+
+    private func deviceCard(_ peer: FerryPeer) -> some View {
+        let isSelected = peer.online && selectedPeer?.id == peer.id
+        return Button {
+            guard peer.online else { return }
+            FerryHaptics.selection()
+            selectedPeerID = peer.deviceID
+            store.setLastPeerID(peer.deviceID)
+            let pref = store.preferredDestination(for: peer.deviceID)
+            destination = peer.options.contains(pref) ? pref : .inbox
+        } label: {
+            HStack(spacing: 12) {
+                FerryPeerAvatar(peer: peer, isSelected: isSelected)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(peer.name)
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(peer.online ? FerryTheme.ink : FerryTheme.sub)
+                            .lineLimit(1)
+                        if peer.inviting {
+                            Button {
+                                FerryHaptics.tap()
+                                onOpenPairPIN(peer)
+                            } label: {
+                                Text("PIN OPEN")
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(FerryTheme.lime.opacity(0.20), in: Capsule())
+                                    .foregroundStyle(FerryTheme.lime)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Text(peer.online ? peer.accessState.label : "Offline")
+                            .foregroundStyle(statusTextColor(peer))
+                        Text("·")
+                            .foregroundStyle(FerryTheme.sub.opacity(0.5))
+                        Text(peer.via.label)
+                            .foregroundStyle(peer.via == .tailscale ? FerryTheme.cyan : FerryTheme.sub)
+                        Text("· \(peer.host)")
+                            .foregroundStyle(FerryTheme.sub.opacity(0.8))
+                            .lineLimit(1)
+                    }
+                    .font(.caption)
+                }
+
+                Spacer(minLength: 4)
+
+                if peer.online {
+                    if peer.accessState == .locked {
+                        Image(systemName: "lock.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(isSelected ? FerryTheme.amber : FerryTheme.sub)
+                    } else if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(FerryTheme.lime)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(
+                isSelected ? FerryTheme.surfaceSelected : FerryTheme.surface,
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(
+                        isSelected
+                            ? (peer.accessState == .locked ? FerryTheme.amber.opacity(0.55) : FerryTheme.lime.opacity(0.55))
+                            : FerryTheme.hairline,
+                        lineWidth: isSelected ? 1.25 : 1
+                    )
+            )
+        }
+        .buttonStyle(FerryPressButtonStyle())
+        .disabled(!peer.online)
+        .opacity(peer.online ? 1.0 : 0.62)
+    }
+
+    private func statusTextColor(_ peer: FerryPeer) -> Color {
+        guard peer.online else { return FerryTheme.sub }
+        switch peer.accessState {
+        case .trusted: return FerryTheme.lime.opacity(0.95)
+        case .askRequired, .open: return FerryTheme.cyan
+        case .locked: return FerryTheme.amber
+        }
+    }
+
+    private func destinationStrip(for peer: FerryPeer) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionLabel("Destination on \(peer.name)")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(peer.options, id: \.self) { opt in
+                        let active = destination == opt
+                        Button {
+                            FerryHaptics.selection()
+                            destination = opt
+                            store.setPreferredDestination(opt, for: peer.deviceID)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: opt.isTemporary ? "clock" : (opt == .inbox ? "tray.fill" : "folder.fill"))
+                                    .font(.caption.weight(.semibold))
+                                Text(opt.chipLabel)
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .foregroundStyle(active ? .black : FerryTheme.ink)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 8)
+                            .background(
+                                active ? FerryTheme.lime : FerryTheme.surface,
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule()
+                                    .stroke(active ? Color.clear : FerryTheme.hairline, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(FerryPressButtonStyle(pressedScale: 0.96))
+                    }
+                }
+                .padding(.horizontal, 2)
+            }
+        }
+    }
+
+    private func sendActionGrid(for peer: FerryPeer) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionLabel("Send to \(peer.name)")
+
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                PhotosPicker(
+                    selection: $photoItems,
+                    maxSelectionCount: 50,
+                    matching: .any(of: [.images, .videos])
+                ) {
+                    actionTile(
+                        title: "Photos & Videos",
+                        subtitle: "Full resolution",
+                        icon: "photo.on.rectangle.angled",
+                        primary: true
+                    )
+                }
+                .buttonStyle(FerryPressButtonStyle())
+                .disabled(isSending)
+
+                Button {
+                    FerryHaptics.tap()
+                    showFileImporter = true
+                } label: {
+                    actionTile(
+                        title: "Files",
+                        subtitle: "Browse iCloud & Phone",
+                        icon: "folder.fill",
+                        primary: false
+                    )
+                }
+                .buttonStyle(FerryPressButtonStyle())
+                .disabled(isSending)
+
+                Button {
+                    FerryHaptics.tap()
+                    sendClipboard(to: peer)
+                } label: {
+                    actionTile(
+                        title: "Clipboard",
+                        subtitle: "Beam copied text",
+                        icon: "doc.on.clipboard.fill",
+                        primary: false
+                    )
+                }
+                .buttonStyle(FerryPressButtonStyle())
+                .disabled(isSending)
+
+                Button {
+                    FerryHaptics.tap()
+                    showTextSheet = true
+                } label: {
+                    actionTile(
+                        title: "Text or Link",
+                        subtitle: "Compose snippet",
+                        icon: "text.bubble.fill",
+                        primary: false
+                    )
+                }
+                .buttonStyle(FerryPressButtonStyle())
+                .disabled(isSending)
+            }
+            .opacity(isSending ? 0.55 : 1.0)
+
+            if peer.accessState == .askRequired {
+                HStack(spacing: 8) {
+                    Image(systemName: "hand.raised.fill")
+                        .font(.caption)
+                        .foregroundStyle(FerryTheme.cyan)
+                    Text("\(peer.name) will ask to accept. Tap “Accept & Always Trust” there once to pair automatically.")
+                        .font(.caption)
+                        .foregroundStyle(FerryTheme.sub)
+                }
+                .padding(.horizontal, 4)
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    private func actionTile(title: String, subtitle: String, icon: String, primary: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Image(systemName: icon)
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(primary ? .black : FerryTheme.lime)
+                .frame(width: 40, height: 40)
+                .background(
+                    primary ? Color.black.opacity(0.12) : FerryTheme.lime.opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                )
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(primary ? .black : FerryTheme.ink)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(primary ? Color.black.opacity(0.68) : FerryTheme.sub)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(
+            primary ? FerryTheme.lime : FerryTheme.surface,
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(primary ? Color.clear : FerryTheme.hairline, lineWidth: 1)
+        )
+    }
+
+    private func lockedPeerCard(_ peer: FerryPeer) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: "lock.fill")
+                    .font(.title3)
+                    .foregroundStyle(FerryTheme.amber)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(peer.name) requires pairing")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(FerryTheme.ink)
+                    Text("Scan its QR code, enter its 6-digit PIN, or switch its receive policy to Ask.")
+                        .font(.caption)
+                        .foregroundStyle(FerryTheme.sub)
+                }
+            }
+            HStack(spacing: 10) {
+                Button {
+                    FerryHaptics.tap()
+                    onOpenPairQR()
+                } label: {
+                    Label("Scan QR", systemImage: "qrcode.viewfinder")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.black)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(FerryTheme.lime, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(FerryPressButtonStyle())
+
+                Button {
+                    FerryHaptics.tap()
+                    onOpenPairPIN(peer)
+                } label: {
+                    Label("Enter PIN", systemImage: "number.square")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(FerryTheme.ink)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(FerryPressButtonStyle())
+            }
+        }
+        .padding(16)
+        .background(FerryTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(FerryTheme.amber.opacity(0.35), lineWidth: 1)
+        )
+    }
+
+    private func waitingApprovalCard(peerName: String) -> some View {
+        HStack(spacing: 12) {
+            ProgressView().tint(FerryTheme.cyan)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Waiting for \(peerName) to accept…")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(FerryTheme.ink)
+                Text("Choose “Accept & Always Trust” there once to pair automatically.")
+                    .font(.caption)
+                    .foregroundStyle(FerryTheme.sub)
+            }
+            Spacer()
+            Button {
+                FerryHaptics.tap()
+                cancelActiveTransfer()
+            } label: {
+                Text("Cancel")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(FerryTheme.amber)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(FerryTheme.amber.opacity(0.14), in: Capsule())
+            }
+            .buttonStyle(FerryPressButtonStyle())
+        }
+        .padding(14)
+        .background(FerryTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(FerryTheme.cyan.opacity(0.35), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Transfer Execution & Cancel
+
+    private func launchSendTask(_ work: @escaping () async -> Void) {
+        activeSendTask?.cancel()
+        activeSendTask = Task {
+            await work()
+        }
+    }
+
+    private func cancelActiveTransfer() {
+        activeClient?.cancel()
+        activeSendTask?.cancel()
+        activeClient = nil
+        waitingForApprovalOn = nil
+        progress = nil
+        isSending = false
+    }
+
+    private func showSuccess(_ msg: String) {
+        FerryHaptics.success()
+        let banner = FerryToast(kind: .success, message: msg)
+        toast = banner
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+            if toast?.id == banner.id { toast = nil }
+        }
+    }
+
+    private func showError(_ msg: String, pairAction: Bool = false) {
+        FerryHaptics.error()
+        toast = FerryToast(
+            kind: .error,
+            message: msg,
+            actionLabel: pairAction ? "Pair" : nil,
+            onAction: pairAction ? onOpenPairQR : nil
+        )
+    }
+
+    private func adoptTrustedFleetIfPresent(_ token: String?) -> Bool {
+        guard let token, let fk = try? FleetKey.fromToken(token) else { return false }
+        store.setFleetKey(fk)
+        server.refreshBonjour()
+        discovery.refresh()
+        return true
+    }
+
+    private func sendClipboard(to peer: FerryPeer) {
+        guard let str = UIPasteboard.general.string, !str.isEmpty else {
+            FerryHaptics.warning()
+            toast = FerryToast(kind: .error, message: "Clipboard is empty")
+            return
+        }
+        launchSendTask { await sendTextPayload(str, save: false, to: peer) }
+    }
+
+    private func sendTextPayload(_ text: String, save: Bool, to peer: FerryPeer) async {
+        isSending = true
+        toast = nil
+        waitingForApprovalOn = nil
+        let client = FerryClient(host: peer.host, port: peer.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 15)
+        activeClient = client
+        defer {
+            activeClient = nil
+            isSending = false
+            waitingForApprovalOn = nil
+        }
+        do {
+            let res = try await client.sendText(senderName: store.deviceName, text: text, destination: destination, save: save) {
+                Task { @MainActor in self.waitingForApprovalOn = peer.name }
+            }
+            let trusted = adoptTrustedFleetIfPresent(res.receivedFleetToken)
+            let base: String
+            if res.clipboard && res.savedAs != nil {
+                base = "Copied & saved on \(peer.name)"
+            } else if res.clipboard {
+                base = "Copied to \(peer.name) clipboard"
+            } else if let s = res.savedAs {
+                base = "Saved to \(peer.name) as \(s)"
+            } else {
+                base = "Sent text to \(peer.name)"
+            }
+            showSuccess(trusted ? "\(base) · Paired!" : base)
+        } catch let err as FerryClientError {
+            switch err {
+            case .cancelled:
+                toast = FerryToast(kind: .info, message: "Transfer cancelled")
+            case .pairingRequired:
+                showError(err.localizedDescription, pairAction: true)
+            default:
+                showError(err.localizedDescription)
+            }
+        } catch {
+            showError(error.localizedDescription)
+        }
+    }
+
+    private func sendImportedFiles(_ urls: [URL], to peer: FerryPeer) async {
+        isSending = true
+        toast = nil
+        progress = nil
+        waitingForApprovalOn = nil
+        let client = FerryClient(host: peer.host, port: peer.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 30)
+        activeClient = client
+        defer {
+            activeClient = nil
+            isSending = false
+            progress = nil
+            waitingForApprovalOn = nil
+        }
+
+        var tempCopies: [URL] = []
+        defer {
+            for u in tempCopies { try? FileManager.default.removeItem(at: u) }
+        }
+
+        do {
+            var uploads: [FerryUploadFile] = []
+            for url in urls {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                let name = url.lastPathComponent
+                let dst = FileManager.default.temporaryDirectory.appendingPathComponent("ferry-up-\(UUID().uuidString)-\(name)")
+                try FileManager.default.copyItem(at: url, to: dst)
+                tempCopies.append(dst)
+                let attrs = try FileManager.default.attributesOfItem(atPath: dst.path)
+                let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                uploads.append(FerryUploadFile(url: dst, filename: name, size: size))
+            }
+
+            let res = try await client.sendFiles(
+                senderName: store.deviceName,
+                files: uploads,
+                destination: destination,
+                onWaitingForApproval: {
+                    Task { @MainActor in self.waitingForApprovalOn = peer.name }
+                },
+                onProgress: { prog in
+                    Task { @MainActor in
+                        self.waitingForApprovalOn = nil
+                        self.progress = prog
+                    }
+                }
+            )
+            let trusted = adoptTrustedFleetIfPresent(res.receivedFleetToken)
+            let base = res.saved.count == 1
+                ? "Sent \(res.saved[0].savedAs) → \(peer.name)"
+                : "Sent \(res.saved.count) files → \(peer.name)"
+            showSuccess(trusted ? "\(base) · Paired!" : base)
+        } catch let err as FerryClientError {
+            switch err {
+            case .cancelled:
+                toast = FerryToast(kind: .info, message: "Transfer cancelled")
+            case .pairingRequired:
+                showError(err.localizedDescription, pairAction: true)
+            default:
+                showError(err.localizedDescription)
+            }
+        } catch {
+            showError(error.localizedDescription)
+        }
+    }
+
+    private func sendSelectedPhotos(_ items: [PhotosPickerItem], to peer: FerryPeer) async {
+        isSending = true
+        toast = nil
+        progress = nil
+        waitingForApprovalOn = nil
+        let client = FerryClient(host: peer.host, port: peer.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 30)
+        activeClient = client
+        defer {
+            activeClient = nil
+            isSending = false
+            progress = nil
+            waitingForApprovalOn = nil
+        }
+
+        var tempCopies: [URL] = []
+        defer {
+            for u in tempCopies { try? FileManager.default.removeItem(at: u) }
+        }
+
+        do {
+            var uploads: [FerryUploadFile] = []
+            for item in items {
+                if Task.isCancelled { throw FerryClientError.cancelled }
+                guard let media = try await item.loadTransferable(type: FerryPickedMedia.self) else { continue }
+                tempCopies.append(media.fileURL)
+                let attrs = try FileManager.default.attributesOfItem(atPath: media.fileURL.path)
+                let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                uploads.append(FerryUploadFile(url: media.fileURL, filename: media.filename, size: size))
+            }
+            guard !uploads.isEmpty else { return }
+
+            let res = try await client.sendFiles(
+                senderName: store.deviceName,
+                files: uploads,
+                destination: destination,
+                onWaitingForApproval: {
+                    Task { @MainActor in self.waitingForApprovalOn = peer.name }
+                },
+                onProgress: { prog in
+                    Task { @MainActor in
+                        self.waitingForApprovalOn = nil
+                        self.progress = prog
+                    }
+                }
+            )
+            let trusted = adoptTrustedFleetIfPresent(res.receivedFleetToken)
+            let base = res.saved.count == 1
+                ? "Sent \(res.saved[0].savedAs) → \(peer.name)"
+                : "Sent \(res.saved.count) items → \(peer.name)"
+            showSuccess(trusted ? "\(base) · Paired!" : base)
+        } catch let err as FerryClientError {
+            switch err {
+            case .cancelled:
+                toast = FerryToast(kind: .info, message: "Transfer cancelled")
+            case .pairingRequired:
+                showError(err.localizedDescription, pairAction: true)
+            default:
+                showError(err.localizedDescription)
+            }
+        } catch {
+            showError(error.localizedDescription)
+        }
+    }
+}
+
+// MARK: - Compose Text Sheet
+
+private struct SendTextSheet: View {
+    let peerName: String
+    @Binding var text: String
+    @Binding var saveAsFile: Bool
+    let onSend: (String, Bool) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                TextEditor(text: $text)
+                    .focused($focused)
+                    .scrollContentBackground(.hidden)
+                    .padding(12)
+                    .background(FerryTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(FerryTheme.hairline, lineWidth: 1)
+                    )
+                    .frame(minHeight: 160)
+
+                Toggle("Also save as .txt file on receiver", isOn: $saveAsFile)
+                    .font(.subheadline)
+                    .padding(.horizontal, 4)
+
+                Spacer()
+            }
+            .padding(16)
+            .background(FerryTheme.canvas.ignoresSafeArea())
+            .navigationTitle("Send to \(peerName)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Send") {
+                        let out = text
+                        let save = saveAsFile
+                        text = ""
+                        dismiss()
+                        onSend(out, save)
+                    }
+                    .fontWeight(.bold)
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .onAppear { focused = true }
+        }
+    }
+}
+
+// MARK: - Add Host Sheet (with Live Probe)
+
+struct AddHostSheet: View {
+    @ObservedObject var store: FerryStore
+    @ObservedObject var discovery: FerryDiscovery
+    let onAdded: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var hostInput = ""
+    @State private var isProbing = false
+    @State private var probeNote: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("LAN or Tailscale IP")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(FerryTheme.sub)
+                    TextField("100.65.53.24 or 192.168.50.117", text: $hostInput)
+                        .keyboardType(.numbersAndPunctuation)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .font(.body.monospaced())
+                        .padding(12)
+                        .background(FerryTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(FerryTheme.hairline, lineWidth: 1))
+                }
+
+                Text("Port 7337 is used by default. Ferry will immediately check if a device is listening there.")
+                    .font(.caption)
+                    .foregroundStyle(FerryTheme.sub)
+
+                if isProbing {
+                    HStack(spacing: 10) {
+                        ProgressView().tint(FerryTheme.lime)
+                        Text("Checking connection…")
+                            .font(.subheadline)
+                            .foregroundStyle(FerryTheme.sub)
+                    }
+                } else if let note = probeNote {
+                    Label(note, systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(FerryTheme.amber)
+                }
+
+                Spacer()
+            }
+            .padding(18)
+            .background(FerryTheme.canvas.ignoresSafeArea())
+            .navigationTitle("Add Host")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Add") {
+                        Task { await probeAndAdd() }
+                    }
+                    .fontWeight(.bold)
+                    .disabled(isProbing || hostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+
+    private func probeAndAdd() async {
+        let raw = hostInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        isProbing = true
+        probeNote = nil
+        defer { isProbing = false }
+
+        store.addManualHost(raw)
+        if let peer = await discovery.probeAddress(raw) {
+            discovery.refresh()
+            onAdded("Found \(peer.name) (\(peer.via.label))")
+            dismiss()
+        } else {
+            discovery.refresh()
+            onAdded("Saved \(raw) (currently unreachable)")
+            dismiss()
+        }
+    }
+}

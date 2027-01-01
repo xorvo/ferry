@@ -10,6 +10,7 @@ public enum FerryClientError: LocalizedError {
     case pairingRequired(String)
     case declined
     case approvalTimedOut
+    case cancelled
     case serverError(Int, String)
     case unexpectedResponse
     case hashMismatch(String)
@@ -23,6 +24,7 @@ public enum FerryClientError: LocalizedError {
         case .pairingRequired(let msg): return msg
         case .declined: return "Transfer was declined by the receiver"
         case .approvalTimedOut: return "Timed out waiting for the receiver to accept"
+        case .cancelled: return "Transfer cancelled"
         case .serverError(_, let msg): return msg
         case .unexpectedResponse: return "Unexpected response from receiver"
         case .hashMismatch(let name): return "Verification failed for \(name)"
@@ -107,6 +109,8 @@ public final class FerryClient {
     private let fleetKey: FleetKey?
     private let delegate = FingerprintSessionDelegate()
     private let session: URLSession
+    private let stateLock = NSLock()
+    private var isCancelledFlag = false
 
     public init(host: String, port: UInt16, deviceID: String, fleetKey: FleetKey?, timeout: TimeInterval = 5) {
         self.host = host
@@ -122,6 +126,19 @@ public final class FerryClient {
 
     deinit {
         session.invalidateAndCancel()
+    }
+
+    public func cancel() {
+        stateLock.lock()
+        isCancelledFlag = true
+        stateLock.unlock()
+        session.invalidateAndCancel()
+    }
+
+    private var cancelled: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isCancelledFlag || Task.isCancelled
     }
 
     private func makeURL(_ pathAndQuery: String) throws -> URL {
@@ -228,7 +245,9 @@ public final class FerryClient {
         let deadline = Date().addingTimeInterval(125)
         let statusPath = "/v2/transfers/\(transferID)/status"
         while true {
+            if cancelled { throw FerryClientError.cancelled }
             try await Task.sleep(nanoseconds: intervalNs)
+            if cancelled { throw FerryClientError.cancelled }
             var req = URLRequest(url: try makeURL(statusPath))
             req.httpMethod = "GET"
             applyAuth(to: &req, method: "GET", path: statusPath, serverCertFP: serverCertFP, uploadToken: statusToken)
@@ -256,40 +275,46 @@ public final class FerryClient {
         save: Bool = false,
         onWaitingForApproval: (() -> Void)? = nil
     ) async throws -> TextSendResult {
-        let fp = try await ensureCertFP()
-        let offer = OfferRequest(
-            senderName: senderName,
-            destination: destination,
-            kind: .text,
-            text: text,
-            save: save
-        )
-        var req = URLRequest(url: try makeURL("/v2/offers"))
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONEncoder().encode(offer)
-        applyAuth(to: &req, method: "POST", path: "/v2/offers", serverCertFP: fp)
+        do {
+            let fp = try await ensureCertFP()
+            let offer = OfferRequest(
+                senderName: senderName,
+                destination: destination,
+                kind: .text,
+                text: text,
+                save: save
+            )
+            var req = URLRequest(url: try makeURL("/v2/offers"))
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONEncoder().encode(offer)
+            applyAuth(to: &req, method: "POST", path: "/v2/offers", serverCertFP: fp)
 
-        let (data, resp) = try await session.data(for: req)
-        let result = try decodeOrThrow(OfferResponse.self, data: data, response: resp)
-        if result.status == "completed" {
-            return TextSendResult(clipboard: result.clipboard ?? false, savedAs: result.savedAs, receivedFleetToken: nil)
+            let (data, resp) = try await session.data(for: req)
+            let result = try decodeOrThrow(OfferResponse.self, data: data, response: resp)
+            if result.status == "completed" {
+                return TextSendResult(clipboard: result.clipboard ?? false, savedAs: result.savedAs, receivedFleetToken: nil)
+            }
+            if result.status == "pending", let tid = result.transferID {
+                onWaitingForApproval?()
+                let approved = try await waitForApproval(
+                    transferID: tid,
+                    statusToken: result.statusToken,
+                    pollAfterMs: result.pollAfterMs ?? 500,
+                    serverCertFP: fp
+                )
+                return TextSendResult(
+                    clipboard: approved.clipboard ?? false,
+                    savedAs: approved.savedAs,
+                    receivedFleetToken: approved.fleetToken
+                )
+            }
+            throw FerryClientError.serverError(403, "Transfer could not be completed")
+        } catch is CancellationError {
+            throw FerryClientError.cancelled
+        } catch let urlErr as URLError where urlErr.code == .cancelled || cancelled {
+            throw FerryClientError.cancelled
         }
-        if result.status == "pending", let tid = result.transferID {
-            onWaitingForApproval?()
-            let approved = try await waitForApproval(
-                transferID: tid,
-                statusToken: result.statusToken,
-                pollAfterMs: result.pollAfterMs ?? 500,
-                serverCertFP: fp
-            )
-            return TextSendResult(
-                clipboard: approved.clipboard ?? false,
-                savedAs: approved.savedAs,
-                receivedFleetToken: approved.fleetToken
-            )
-        }
-        throw FerryClientError.serverError(403, "Transfer could not be completed")
     }
 
     public func sendFiles(
@@ -299,109 +324,135 @@ public final class FerryClient {
         onWaitingForApproval: (() -> Void)? = nil,
         onProgress: ((TransferProgress) -> Void)? = nil
     ) async throws -> FilesSendResult {
-        let fp = try await ensureCertFP()
-        let totalBytes = files.reduce(Int64(0)) { $0 + Int64($1.size) }
-        let offer = OfferRequest(
-            senderName: senderName,
-            destination: destination,
-            kind: .files,
-            items: files.map { OfferItem(path: $0.filename, size: $0.size) }
-        )
-
-        var offerReq = URLRequest(url: try makeURL("/v2/offers"))
-        offerReq.httpMethod = "POST"
-        offerReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        offerReq.httpBody = try JSONEncoder().encode(offer)
-        applyAuth(to: &offerReq, method: "POST", path: "/v2/offers", serverCertFP: fp)
-
-        let (offerData, offerResp) = try await session.data(for: offerReq)
-        let accepted = try decodeOrThrow(OfferResponse.self, data: offerData, response: offerResp)
-
-        let transferID: String
-        let uploadToken: String
-        var receivedFleetToken: String?
-
-        if accepted.status == "accepted", let tid = accepted.transferID, let tok = accepted.uploadToken {
-            transferID = tid
-            uploadToken = tok
-        } else if accepted.status == "pending", let tid = accepted.transferID {
-            onWaitingForApproval?()
-            let approved = try await waitForApproval(
-                transferID: tid,
-                statusToken: accepted.statusToken,
-                pollAfterMs: accepted.pollAfterMs ?? 500,
-                serverCertFP: fp
-            )
-            guard let tok = approved.uploadToken else {
-                throw FerryClientError.unexpectedResponse
-            }
-            transferID = tid
-            uploadToken = tok
-            receivedFleetToken = approved.fleetToken
-        } else {
-            throw FerryClientError.serverError(403, "Transfer was not accepted")
-        }
-
-        var committedItems: [CommitItem] = []
-        var completedBytes: Int64 = 0
-
         do {
-            for (idx, file) in files.enumerated() {
-                let (localSHA, verifiedSize) = try FerryCrypto.sha256File(url: file.url)
-                let itemPath = "/v2/transfers/\(transferID)/items/\(idx)"
-                var putReq = URLRequest(url: try makeURL(itemPath))
-                putReq.httpMethod = "PUT"
-                putReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-                putReq.setValue(String(verifiedSize), forHTTPHeaderField: "Content-Length")
-                applyAuth(to: &putReq, method: "PUT", path: itemPath, serverCertFP: fp, uploadToken: uploadToken)
+            let fp = try await ensureCertFP()
+            let totalBytes = files.reduce(Int64(0)) { $0 + Int64($1.size) }
+            let offer = OfferRequest(
+                senderName: senderName,
+                destination: destination,
+                kind: .files,
+                items: files.map { OfferItem(path: $0.filename, size: $0.size) }
+            )
 
-                let baseCompleted = completedBytes
-                delegate.onBytesSent = { sent, _ in
+            var offerReq = URLRequest(url: try makeURL("/v2/offers"))
+            offerReq.httpMethod = "POST"
+            offerReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            offerReq.httpBody = try JSONEncoder().encode(offer)
+            applyAuth(to: &offerReq, method: "POST", path: "/v2/offers", serverCertFP: fp)
+
+            let (offerData, offerResp) = try await session.data(for: offerReq)
+            let accepted = try decodeOrThrow(OfferResponse.self, data: offerData, response: offerResp)
+
+            let transferID: String
+            let uploadToken: String
+            var receivedFleetToken: String?
+
+            if accepted.status == "accepted", let tid = accepted.transferID, let tok = accepted.uploadToken {
+                transferID = tid
+                uploadToken = tok
+            } else if accepted.status == "pending", let tid = accepted.transferID {
+                onWaitingForApproval?()
+                let approved = try await waitForApproval(
+                    transferID: tid,
+                    statusToken: accepted.statusToken,
+                    pollAfterMs: accepted.pollAfterMs ?? 500,
+                    serverCertFP: fp
+                )
+                guard let tok = approved.uploadToken else {
+                    throw FerryClientError.unexpectedResponse
+                }
+                transferID = tid
+                uploadToken = tok
+                receivedFleetToken = approved.fleetToken
+            } else {
+                throw FerryClientError.serverError(403, "Transfer was not accepted")
+            }
+
+            var committedItems: [CommitItem] = []
+            var completedBytes: Int64 = 0
+            let uploadStart = Date()
+
+            do {
+                for (idx, file) in files.enumerated() {
+                    if cancelled { throw FerryClientError.cancelled }
+                    let (localSHA, verifiedSize) = try FerryCrypto.sha256File(url: file.url)
+                    let itemPath = "/v2/transfers/\(transferID)/items/\(idx)"
+                    var putReq = URLRequest(url: try makeURL(itemPath))
+                    putReq.httpMethod = "PUT"
+                    putReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                    putReq.setValue(String(verifiedSize), forHTTPHeaderField: "Content-Length")
+                    applyAuth(to: &putReq, method: "PUT", path: itemPath, serverCertFP: fp, uploadToken: uploadToken)
+
+                    let baseCompleted = completedBytes
+                    let progressLock = NSLock()
+                    var lastEmit = Date.distantPast
+                    delegate.onBytesSent = { sent, _ in
+                        let now = Date()
+                        progressLock.lock()
+                        let shouldEmit = now.timeIntervalSince(lastEmit) >= 0.08 || sent >= Int64(verifiedSize)
+                        if shouldEmit { lastEmit = now }
+                        progressLock.unlock()
+                        guard shouldEmit else { return }
+                        let totalDone = baseCompleted + sent
+                        let elapsed = max(0.05, now.timeIntervalSince(uploadStart))
+                        onProgress?(TransferProgress(
+                            currentFile: file.filename,
+                            bytesSent: totalDone,
+                            totalBytes: totalBytes,
+                            bytesPerSecond: Double(totalDone) / elapsed,
+                            itemIndex: idx,
+                            totalItems: files.count
+                        ))
+                    }
+                    let (putData, putResp) = try await session.upload(for: putReq, fromFile: file.url)
+                    delegate.onBytesSent = nil
+                    let receipt = try decodeOrThrow(ItemUploadResponse.self, data: putData, response: putResp)
+                    guard receipt.index == idx, receipt.size == verifiedSize, receipt.sha256 == localSHA else {
+                        throw FerryClientError.hashMismatch(file.filename)
+                    }
+                    completedBytes += Int64(verifiedSize)
+                    let elapsed = max(0.05, Date().timeIntervalSince(uploadStart))
                     onProgress?(TransferProgress(
                         currentFile: file.filename,
-                        bytesSent: baseCompleted + sent,
+                        bytesSent: completedBytes,
                         totalBytes: totalBytes,
-                        itemIndex: idx,
+                        bytesPerSecond: Double(completedBytes) / elapsed,
+                        itemIndex: idx + 1,
                         totalItems: files.count
                     ))
+                    committedItems.append(CommitItem(index: idx, sha256: localSHA))
                 }
-                let (putData, putResp) = try await session.upload(for: putReq, fromFile: file.url)
-                delegate.onBytesSent = nil
-                let receipt = try decodeOrThrow(ItemUploadResponse.self, data: putData, response: putResp)
-                guard receipt.index == idx, receipt.size == verifiedSize, receipt.sha256 == localSHA else {
-                    throw FerryClientError.hashMismatch(file.filename)
-                }
-                completedBytes += Int64(verifiedSize)
-                onProgress?(TransferProgress(
-                    currentFile: file.filename,
-                    bytesSent: completedBytes,
-                    totalBytes: totalBytes,
-                    itemIndex: idx + 1,
-                    totalItems: files.count
-                ))
-                committedItems.append(CommitItem(index: idx, sha256: localSHA))
+            } catch {
+                // Best-effort remote cleanup using a fresh tiny session if our main session was cancelled
+                await sendCancelCleanup(transferID: transferID, uploadToken: uploadToken, serverCertFP: fp)
+                throw error
             }
-        } catch {
-            let cancelPath = "/v2/transfers/\(transferID)"
-            if let url = try? makeURL(cancelPath) {
-                var delReq = URLRequest(url: url)
-                delReq.httpMethod = "DELETE"
-                applyAuth(to: &delReq, method: "DELETE", path: cancelPath, serverCertFP: fp, uploadToken: uploadToken)
-                _ = try? await session.data(for: delReq)
-            }
-            throw error
+
+            let commitPath = "/v2/transfers/\(transferID)/commit"
+            var commitReq = URLRequest(url: try makeURL(commitPath))
+            commitReq.httpMethod = "POST"
+            commitReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            commitReq.httpBody = try JSONEncoder().encode(CommitRequest(items: committedItems))
+            applyAuth(to: &commitReq, method: "POST", path: commitPath, serverCertFP: fp, uploadToken: uploadToken)
+
+            let (commitData, commitResp) = try await session.data(for: commitReq)
+            let commit = try decodeOrThrow(CommitResponse.self, data: commitData, response: commitResp)
+            return FilesSendResult(saved: commit.saved, receivedFleetToken: receivedFleetToken)
+        } catch is CancellationError {
+            throw FerryClientError.cancelled
+        } catch let urlErr as URLError where urlErr.code == .cancelled || cancelled {
+            throw FerryClientError.cancelled
         }
+    }
 
-        let commitPath = "/v2/transfers/\(transferID)/commit"
-        var commitReq = URLRequest(url: try makeURL(commitPath))
-        commitReq.httpMethod = "POST"
-        commitReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        commitReq.httpBody = try JSONEncoder().encode(CommitRequest(items: committedItems))
-        applyAuth(to: &commitReq, method: "POST", path: commitPath, serverCertFP: fp, uploadToken: uploadToken)
-
-        let (commitData, commitResp) = try await session.data(for: commitReq)
-        let commit = try decodeOrThrow(CommitResponse.self, data: commitData, response: commitResp)
-        return FilesSendResult(saved: commit.saved, receivedFleetToken: receivedFleetToken)
+    private func sendCancelCleanup(transferID: String, uploadToken: String, serverCertFP: String) async {
+        let cancelPath = "/v2/transfers/\(transferID)"
+        guard let url = try? makeURL(cancelPath) else { return }
+        let cleanupClient = FerryClient(host: host, port: port, deviceID: deviceID, fleetKey: fleetKey, timeout: 3)
+        var delReq = URLRequest(url: url)
+        delReq.httpMethod = "DELETE"
+        cleanupClient.applyAuth(to: &delReq, method: "DELETE", path: cancelPath, serverCertFP: serverCertFP, uploadToken: uploadToken)
+        _ = try? await cleanupClient.session.data(for: delReq)
     }
 
     public func joinViaPin(myName: String, pin: String) async throws -> FleetKey {

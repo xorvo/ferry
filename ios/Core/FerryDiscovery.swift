@@ -10,8 +10,9 @@ public final class FerryDiscovery: ObservableObject {
 
     private let store: FerryStore
     private var browser: NWBrowser?
-    private var discoveredEndpoints: [String: (host: String, port: UInt16, via: ReachVia)] = [:]
+    private var endpointByService: [NWEndpoint: (host: String, port: UInt16, via: ReachVia)] = [:]
     private var probeTask: Task<Void, Never>?
+    private var debounceTask: Task<Void, Never>?
 
     public init(store: FerryStore = .shared) {
         self.store = store
@@ -23,11 +24,29 @@ public final class FerryDiscovery: ObservableObject {
         let params = NWParameters()
         params.includePeerToPeer = true
         let browser = NWBrowser(for: .bonjour(type: FerryConstants.bonjourType, domain: "local."), using: params)
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
+        browser.browseResultsChangedHandler = { [weak self] results, changes in
             guard let self else { return }
             Task { @MainActor in
-                for res in results {
+                var changed = false
+                for change in changes {
+                    switch change {
+                    case .removed(let res):
+                        if self.endpointByService.removeValue(forKey: res.endpoint) != nil {
+                            changed = true
+                        }
+                    case .added(let res):
+                        self.resolveBonjour(res.endpoint)
+                    case .changed(_, let newRes, _):
+                        self.resolveBonjour(newRes.endpoint)
+                    default:
+                        break
+                    }
+                }
+                for res in results where self.endpointByService[res.endpoint] == nil {
                     self.resolveBonjour(res.endpoint)
+                }
+                if changed {
+                    self.scheduleDebouncedRefresh()
                 }
             }
         }
@@ -39,18 +58,64 @@ public final class FerryDiscovery: ObservableObject {
     public func stop() {
         browser?.cancel()
         browser = nil
+        debounceTask?.cancel()
+        debounceTask = nil
         probeTask?.cancel()
         probeTask = nil
+        endpointByService.removeAll()
         isScanning = false
     }
 
     public func refresh() {
+        debounceTask?.cancel()
         probeTask?.cancel()
         isScanning = true
         probeTask = Task { [weak self] in
             guard let self else { return }
             await self.probeAllCandidates()
-            self.isScanning = false
+            if !Task.isCancelled {
+                self.isScanning = false
+            }
+        }
+    }
+
+    public func probeAddress(_ raw: String) async -> FerryPeer? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let (host, port) = Self.parseHostPort(trimmed) else { return nil }
+        let via: ReachVia = FerryValidation.isTailscaleIP(host) ? .tailscale : .lan
+        let client = FerryClient(
+            host: host,
+            port: port,
+            deviceID: store.deviceID,
+            fleetKey: store.fleetKey,
+            timeout: 2.0
+        )
+        guard let (info, verified, _) = try? await client.getInfo(),
+              info.deviceID != store.deviceID else {
+            return nil
+        }
+        return FerryPeer(
+            deviceID: info.deviceID,
+            name: info.name,
+            platform: info.platform,
+            host: host,
+            port: port,
+            via: via,
+            fleetVerified: verified,
+            policy: info.policy,
+            inviting: info.inviting ?? false,
+            online: true,
+            folders: info.folders,
+            temporary: info.temporary
+        )
+    }
+
+    private func scheduleDebouncedRefresh() {
+        debounceTask?.cancel()
+        debounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled else { return }
+            self?.refresh()
         }
     }
 
@@ -64,13 +129,13 @@ public final class FerryDiscovery: ObservableObject {
                    case .hostPort(let host, let port) = remote {
                     let hostStr = Self.cleanHost(host)
                     let portVal = port.rawValue
-                    let key = "\(hostStr):\(portVal)"
                     let via: ReachVia = FerryValidation.isTailscaleIP(hostStr) ? .tailscale : .lan
                     Task { @MainActor [weak self] in
                         guard let self else { return }
-                        if self.discoveredEndpoints[key] == nil {
-                            self.discoveredEndpoints[key] = (hostStr, portVal, via)
-                            self.refresh()
+                        let existing = self.endpointByService[endpoint]
+                        if existing?.host != hostStr || existing?.port != portVal {
+                            self.endpointByService[endpoint] = (hostStr, portVal, via)
+                            self.scheduleDebouncedRefresh()
                         }
                     }
                 }
@@ -113,7 +178,7 @@ public final class FerryDiscovery: ObservableObject {
             }
         }
 
-        for (_, ep) in discoveredEndpoints {
+        for (_, ep) in endpointByService {
             add(ep.host, ep.port, ep.via)
         }
         for (_, cached) in store.state.cachedPeers {
@@ -185,6 +250,8 @@ public final class FerryDiscovery: ObservableObject {
                 byDevice[peer.deviceID] = peer
             }
         }
+
+        if Task.isCancelled { return }
 
         // Include offline cached fleet peers so the user can see their known fleet
         for (_, cached) in store.state.cachedPeers where cached.deviceID != myID && byDevice[cached.deviceID] == nil {
