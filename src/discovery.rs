@@ -75,22 +75,49 @@ impl DiscoveredPeer {
     }
 }
 
+pub fn is_routable_peer_ipv4(v4: Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    if v4.is_loopback()
+        || v4.is_link_local()
+        || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
+        || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+        || v4 == Ipv4Addr::new(172, 17, 0, 1)
+        || v4 == Ipv4Addr::new(192, 168, 122, 1)
+    {
+        return false;
+    }
+    v4.is_private() || is_tailscale_ip(IpAddr::V4(v4))
+}
+
 pub fn local_ipv4_addrs() -> Vec<Ipv4Addr> {
-    let mut out = Vec::new();
+    const IGNORED_PREFIXES: &[&str] = &[
+        "docker", "virbr", "br-", "veth", "cni", "flannel", "podman", "rmnet", "pdp_ip", "bridge",
+        "awdl", "llw",
+    ];
+    let mut lan = Vec::new();
+    let mut ts = Vec::new();
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
         for iface in ifaces {
             if iface.is_loopback() {
                 continue;
             }
-            if let IpAddr::V4(v4) = iface.ip()
-                && !v4.is_link_local()
-                && !out.contains(&v4)
-            {
-                out.push(v4);
+            let name_lc = iface.name.to_ascii_lowercase();
+            let ignored_lan = IGNORED_PREFIXES.iter().any(|p| name_lc.starts_with(p));
+            if let IpAddr::V4(v4) = iface.ip() {
+                if is_tailscale_ip(IpAddr::V4(v4)) {
+                    if !ts.contains(&v4) {
+                        ts.push(v4);
+                    }
+                } else if !ignored_lan && is_routable_peer_ipv4(v4) && !lan.contains(&v4) {
+                    lan.push(v4);
+                }
             }
         }
     }
-    out
+    lan.sort();
+    ts.sort();
+    lan.extend(ts);
+    lan
 }
 
 pub fn is_tailscale_ip(ip: IpAddr) -> bool {

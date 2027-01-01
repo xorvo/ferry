@@ -173,11 +173,23 @@ public final class FerryStore: ObservableObject {
                 if let existing = st.cachedPeers[p.deviceID] {
                     for e in existing.endpoints where !eps.contains(e) { eps.append(e) }
                 }
+                let clean = eps.filter { ep in
+                    let host = ep.split(separator: ":").first.map(String.init) ?? ep
+                    return FerryNet.isRoutablePeerHost(host)
+                }.sorted { a, b in
+                    let ha = a.split(separator: ":").first.map(String.init) ?? a
+                    let hb = b.split(separator: ":").first.map(String.init) ?? b
+                    let ta = FerryValidation.isTailscaleIP(ha)
+                    let tb = FerryValidation.isTailscaleIP(hb)
+                    if ta != tb { return !ta }
+                    return a < b
+                }
+                guard !clean.isEmpty else { continue }
                 st.cachedPeers[p.deviceID] = CachedPeer(
                     deviceID: p.deviceID,
                     name: p.name,
                     platform: p.platform,
-                    endpoints: Array(eps.prefix(8)),
+                    endpoints: Array(clean.prefix(8)),
                     lastSeen: now,
                     folders: st.cachedPeers[p.deviceID]?.folders ?? ["Inbox"],
                     temporary: st.cachedPeers[p.deviceID]?.temporary ?? true

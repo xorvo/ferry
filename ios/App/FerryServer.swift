@@ -198,31 +198,7 @@ public final class FerryServer: ObservableObject {
     }
 
     public nonisolated static func enumerateLocalIPv4() -> [String] {
-        var addrs: [String] = []
-        var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
-        defer { freeifaddrs(ifaddr) }
-        var ptr: UnsafeMutablePointer<ifaddrs>? = first
-        while let cur = ptr {
-            let flags = Int32(cur.pointee.ifa_flags)
-            if (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0,
-               let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
-                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
-                    let ip = String(cString: host)
-                    if !ip.hasPrefix("169.254.") && !addrs.contains(ip) {
-                        addrs.append(ip)
-                    }
-                }
-            }
-            ptr = cur.pointee.ifa_next
-        }
-        return addrs.sorted { a, b in
-            let aLAN = FerryValidation.isPrivateLANIP(a)
-            let bLAN = FerryValidation.isPrivateLANIP(b)
-            if aLAN != bLAN { return aLAN }
-            return a < b
-        }
+        FerryNet.localIPv4Addresses()
     }
 }
 

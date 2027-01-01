@@ -151,7 +151,15 @@ class FerryStore(private val context: Context) {
             for (p in resp.peers) {
                 if (p.deviceId == st.deviceId || p.endpoints.isEmpty()) continue
                 val existing = peers[p.deviceId]
-                val mergedEps = (p.endpoints + existing?.endpoints.orEmpty()).distinct().take(8)
+                val mergedEps = (p.endpoints + existing?.endpoints.orEmpty())
+                    .filter { ep ->
+                        val host = ep.substringBeforeLast(':')
+                        FerryDiscovery.isRoutablePeerHost(host)
+                    }
+                    .distinct()
+                    .sortedWith(compareBy({ FerryValidation.isTailscaleIp(it.substringBeforeLast(':')) }, { it }))
+                    .take(8)
+                if (mergedEps.isEmpty()) continue
                 peers = peers + (
                     p.deviceId to CachedPeer(
                         deviceId = p.deviceId,

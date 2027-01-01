@@ -16,6 +16,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.Inet4Address
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.SocketException
 import java.security.MessageDigest
@@ -167,11 +168,16 @@ class FerryServer(
         try {
             val ssf = tlsIdentity.sslContext.serverSocketFactory
             val sock = try {
-                (ssf.createServerSocket(store.port) as SSLServerSocket)
+                (ssf.createServerSocket() as SSLServerSocket).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(store.port))
+                }
             } catch (_: Exception) {
-                (ssf.createServerSocket(0) as SSLServerSocket)
+                (ssf.createServerSocket() as SSLServerSocket).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(0))
+                }
             }
-            sock.reuseAddress = true
             serverSocket = sock
             _port.value = sock.localPort
             _isRunning.value = true
@@ -210,27 +216,7 @@ class FerryServer(
     }
 
     fun refreshLocalIps() {
-        val ips = mutableListOf<String>()
-        runCatching {
-            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
-            while (ifaces.hasMoreElements()) {
-                val iface = ifaces.nextElement()
-                if (!iface.isUp || iface.isLoopback) continue
-                val addrs = iface.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        val host = addr.hostAddress ?: continue
-                        if (!host.startsWith("169.254.") && host !in ips) {
-                            ips.add(host)
-                        }
-                    }
-                }
-            }
-        }
-        // Prefer LAN 192.168 / 10 / 172 first, then Tailscale 100.x
-        ips.sortWith(compareBy({ FerryValidation.isTailscaleIp(it) }, { it }))
-        _localIps.value = ips
+        _localIps.value = FerryDiscovery.enumerateLocalLanAndTailscaleIps()
     }
 
     fun isInvitingNow(): Boolean = synchronized(inviteLock) {

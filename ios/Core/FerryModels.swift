@@ -263,8 +263,18 @@ public struct FleetPeersSyncRequest: Codable {
 }
 
 public enum FerryNet {
+    public static func isRoutablePeerHost(_ host: String) -> Bool {
+        if host.hasPrefix("127.") || host.hasPrefix("169.254.") ||
+           host.hasPrefix("192.0.0.") || host.hasPrefix("198.18.") ||
+           host == "172.17.0.1" || host == "192.168.122.1" {
+            return false
+        }
+        return FerryValidation.isTailscaleIP(host) || FerryValidation.isPrivateLANIP(host)
+    }
+
     public static func localIPv4Addresses() -> [String] {
-        var addrs: [String] = []
+        var lan: [String] = []
+        var ts: [String] = []
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
         defer { freeifaddrs(ifaddr) }
@@ -273,17 +283,21 @@ public enum FerryNet {
             let flags = Int32(cur.pointee.ifa_flags)
             if (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0,
                let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
+                let ifName = String(cString: cur.pointee.ifa_name).lowercased()
                 var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                 if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
                     let ip = String(cString: host)
-                    if !ip.hasPrefix("169.254.") && !addrs.contains(ip) {
-                        addrs.append(ip)
+                    if FerryValidation.isTailscaleIP(ip) {
+                        if !ts.contains(ip) { ts.append(ip) }
+                    } else if ifName.hasPrefix("en") && isRoutablePeerHost(ip) && !lan.contains(ip) {
+                        // Only advertise real Wi-Fi/Ethernet LAN IPv4 (skip cellular pdp_ip*, awdl*, llw*)
+                        lan.append(ip)
                     }
                 }
             }
             ptr = cur.pointee.ifa_next
         }
-        return addrs
+        return lan.sorted() + ts.sorted()
     }
 }
 

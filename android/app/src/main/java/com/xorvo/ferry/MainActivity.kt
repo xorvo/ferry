@@ -286,6 +286,9 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         val app = application as FerryApp
+        if (!app.server.isRunning.value) {
+            FerryReceiverService.start(this)
+        }
         app.server.refreshLocalIps()
         app.discovery.refresh()
     }

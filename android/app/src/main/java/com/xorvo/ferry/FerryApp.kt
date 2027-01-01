@@ -50,6 +50,7 @@ class FerryApp : Application() {
         )
         server.onServiceStateChanged = {
             if (server.isRunning.value) {
+                discovery.localServerPort = server.port.value
                 discovery.registerAdvertisement(server.port.value, server.isInvitingNow())
             } else {
                 discovery.unregisterAdvertisement()

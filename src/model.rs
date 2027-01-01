@@ -443,6 +443,10 @@ impl PeerCache {
                 .endpoints
                 .iter()
                 .filter_map(|e| e.parse::<SocketAddr>().ok())
+                .filter(|sa| match sa.ip() {
+                    std::net::IpAddr::V4(v4) => crate::discovery::is_routable_peer_ipv4(v4),
+                    std::net::IpAddr::V6(_) => false,
+                })
                 .collect();
             if parsed_addrs.is_empty() {
                 continue;
@@ -456,12 +460,23 @@ impl PeerCache {
                     existing.platform = info.platform.clone();
                     changed = true;
                 }
+                let before_len = existing.addrs.len();
+                existing.addrs.retain(|sa| match sa.ip() {
+                    std::net::IpAddr::V4(v4) => crate::discovery::is_routable_peer_ipv4(v4),
+                    std::net::IpAddr::V6(_) => false,
+                });
+                if existing.addrs.len() != before_len {
+                    changed = true;
+                }
                 for addr in parsed_addrs.into_iter().rev() {
                     if !existing.addrs.contains(&addr) {
                         existing.addrs.insert(0, addr);
                         changed = true;
                     }
                 }
+                existing
+                    .addrs
+                    .sort_by_key(|sa| (crate::discovery::is_tailscale_ip(sa.ip()), sa.to_string()));
                 existing.addrs.truncate(8);
                 if existing.last_seen < now {
                     existing.last_seen = now;

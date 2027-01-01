@@ -38,6 +38,9 @@ class FerryDiscovery(
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
+    @Volatile
+    var localServerPort: Int = FerryConstants.DEFAULT_PORT
+
     private val _peers = MutableStateFlow<List<FerryPeer>>(emptyList())
     val peers: StateFlow<List<FerryPeer>> = _peers.asStateFlow()
 
@@ -345,15 +348,29 @@ class FerryDiscovery(
         val fk = store.fleetKey
         val probed = candidates.values.map { (host, port, via) ->
             scope.async {
-                val client = FerryClient(
+                val wifiSf = FerryClient.socketFactoryForHost(context, host)
+                val primary = FerryClient(
                     host = host,
                     port = port,
                     deviceId = myId,
                     fleetKey = fk,
                     timeoutSec = 2L,
-                    socketFactory = FerryClient.socketFactoryForHost(context, host)
+                    socketFactory = wifiSf
                 )
-                val res = runCatching { client.getInfo() }.getOrNull() ?: return@async null
+                val res = runCatching { primary.getInfo() }.getOrNull() ?: if (wifiSf != null) {
+                    // Fallback to system default routing if Wi-Fi bound socket was rejected by VPN policy
+                    val fallback = FerryClient(
+                        host = host,
+                        port = port,
+                        deviceId = myId,
+                        fleetKey = fk,
+                        timeoutSec = 2L,
+                        socketFactory = null
+                    )
+                    runCatching { fallback.getInfo() }.getOrNull()
+                } else {
+                    null
+                } ?: return@async null
                 val (info, verified, _) = res
                 if (info.deviceId == myId) return@async null
                 FerryPeer(
@@ -419,7 +436,7 @@ class FerryDiscovery(
                     p.endpoints.map { "$id|$it" }
                 }.toSet()
                 val outgoing = buildList {
-                    val selfEps = localAllIpv4().map { "$it:${FerryConstants.DEFAULT_PORT}" }
+                    val selfEps = enumerateLocalLanAndTailscaleIps().map { "$it:$localServerPort" }
                     if (selfEps.isNotEmpty()) {
                         add(
                             FleetPeerInfo(
@@ -521,29 +538,49 @@ class FerryDiscovery(
         }
     }
 
-    private fun localAllIpv4(): List<String> = runCatching {
-        val out = mutableListOf<String>()
-        val ifaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
-        while (ifaces.hasMoreElements()) {
-            val iface = ifaces.nextElement()
-            if (!iface.isUp || iface.isLoopback) continue
-            val addrs = iface.inetAddresses
-            while (addrs.hasMoreElements()) {
-                val addr = addrs.nextElement()
-                if (addr is Inet4Address) {
+    private fun localTailscaleIpv4(): String? =
+        enumerateLocalLanAndTailscaleIps().firstOrNull { FerryValidation.isTailscaleIp(it) }
+
+    companion object {
+        private val IGNORED_IFACE_PREFIXES = listOf(
+            "rmnet", "ccmni", "clat", "v4-", "dummy", "pdp_ip",
+            "docker", "virbr", "br-", "veth", "cni", "flannel", "podman"
+        )
+
+        fun isRoutablePeerHost(host: String): Boolean {
+            if (host.startsWith("127.") || host.startsWith("169.254.") ||
+                host.startsWith("192.0.0.") || host.startsWith("198.18.") ||
+                host == "172.17.0.1" || host == "192.168.122.1"
+            ) {
+                return false
+            }
+            return FerryValidation.isTailscaleIp(host) || FerryValidation.isPrivateLanIp(host)
+        }
+
+        fun enumerateLocalLanAndTailscaleIps(): List<String> = runCatching {
+            val lan = mutableListOf<String>()
+            val ts = mutableListOf<String>()
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val ifaceName = iface.name.lowercase()
+                val ignoredForLan = IGNORED_IFACE_PREFIXES.any { ifaceName.startsWith(it) }
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr !is Inet4Address || addr.isLoopbackAddress) continue
                     val h = addr.hostAddress ?: continue
-                    if (!h.startsWith("169.254.") && !out.contains(h)) {
-                        out.add(h)
+                    if (FerryValidation.isTailscaleIp(h)) {
+                        if (h !in ts) ts.add(h)
+                    } else if (!ignoredForLan && isRoutablePeerHost(h) && h !in lan) {
+                        lan.add(h)
                     }
                 }
             }
-        }
-        out
-    }.getOrDefault(emptyList())
+            lan.sorted() + ts.sorted()
+        }.getOrDefault(emptyList())
 
-    private fun localTailscaleIpv4(): String? = localAllIpv4().firstOrNull { FerryValidation.isTailscaleIp(it) }
-
-    companion object {
         fun parseHostPort(raw: String): Pair<String, Int>? {
             if (raw.isEmpty()) return null
             val idx = raw.lastIndexOf(':')
