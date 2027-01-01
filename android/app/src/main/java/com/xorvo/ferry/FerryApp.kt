@@ -2,6 +2,7 @@ package com.xorvo.ferry
 
 import android.app.Application
 import com.xorvo.ferry.core.AppUpdateInfo
+import com.xorvo.ferry.core.FerryCrashLog
 import com.xorvo.ferry.core.FerryDiscovery
 import com.xorvo.ferry.core.FerryReceiverService
 import com.xorvo.ferry.core.FerryServer
@@ -30,6 +31,7 @@ class FerryApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        FerryCrashLog.install(this)
         FerryReceiverService.ensureChannels(this)
         store = FerryStore(this)
         discovery = FerryDiscovery(this, store)

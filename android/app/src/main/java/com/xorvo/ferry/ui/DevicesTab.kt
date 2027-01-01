@@ -18,9 +18,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddCircleOutline
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Key
@@ -65,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.xorvo.ferry.BuildConfig
 import com.xorvo.ferry.FerryApp
+import com.xorvo.ferry.core.FerryCrashLog
 import com.xorvo.ferry.core.FerryPolicy
 import com.xorvo.ferry.core.FerryUpdater
 import com.xorvo.ferry.core.FerryValidation
@@ -92,6 +96,8 @@ fun DevicesTab(
     var showResetConfirm by remember { mutableStateOf(false) }
     var showInviteSheet by remember { mutableStateOf(false) }
     var showAddHost by remember { mutableStateOf(false) }
+    var showCrashLog by remember { mutableStateOf(false) }
+    val recentCrashes = remember { FerryCrashLog.crashCountLast7Days(context) }
 
     var checkingUpdate by remember { mutableStateOf(false) }
     var downloadingUpdate by remember { mutableStateOf(false) }
@@ -416,6 +422,34 @@ fun DevicesTab(
                             CircularProgressIndicator(color = FerryColors.Lime, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                         }
                     }
+                    HorizontalDivider(color = FerryColors.Hairline)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showCrashLog = true }
+                            .padding(horizontal = 14.dp, vertical = 14.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.BugReport,
+                            contentDescription = null,
+                            tint = if (recentCrashes > 0) FerryColors.Amber else FerryColors.Sub,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Crash & Exit Diagnostics", color = FerryColors.Ink, fontSize = 14.5.sp)
+                            Text(
+                                text = if (recentCrashes > 0) {
+                                    "$recentCrashes crash/ANR exit(s) recorded by Android in last 7d"
+                                } else {
+                                    "View Android exit history & captured stack traces"
+                                },
+                                color = if (recentCrashes > 0) FerryColors.Amber else FerryColors.Sub,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
                 }
             }
 
@@ -508,6 +542,47 @@ fun DevicesTab(
             },
             dismissButton = {
                 TextButton(onClick = { showResetConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showCrashLog) {
+        var report by remember { mutableStateOf(FerryCrashLog.collectReport(context)) }
+        AlertDialog(
+            onDismissRequest = { showCrashLog = false },
+            containerColor = FerryColors.Surface,
+            title = { Text("Crash & Exit Diagnostics", color = FerryColors.Ink) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        text = report,
+                        color = FerryColors.Sub,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("Ferry Diagnostics", report))
+                    onToast(FerryToast(FerryToast.Kind.SUCCESS, "Diagnostics copied to clipboard"))
+                }) { Text("Copy", color = FerryColors.Lime) }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        FerryCrashLog.clear(context)
+                        report = FerryCrashLog.collectReport(context)
+                    }) { Text("Clear", color = FerryColors.Sub) }
+                    TextButton(onClick = { showCrashLog = false }) { Text("Close") }
+                }
             }
         )
     }

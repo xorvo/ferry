@@ -561,7 +561,7 @@ struct SendTabView: View {
                 } label: {
                     actionTile(
                         title: "Clipboard",
-                        subtitle: "Beam copied text",
+                        subtitle: "Text or image",
                         icon: "doc.on.clipboard.fill",
                         primary: false
                     )
@@ -760,12 +760,85 @@ struct SendTabView: View {
     }
 
     private func sendClipboard(to peer: FerryPeer) {
-        guard let str = UIPasteboard.general.string, !str.isEmpty else {
-            FerryHaptics.warning()
-            toast = FerryToast(kind: .error, message: "Clipboard is empty")
+        let pb = UIPasteboard.general
+        if pb.hasImages {
+            if let png = pb.data(forPasteboardType: "public.png"), !png.isEmpty {
+                launchSendTask { await sendClipboardImageData(png, ext: "png", to: peer) }
+                return
+            }
+            if let jpg = pb.data(forPasteboardType: "public.jpeg"), !jpg.isEmpty {
+                launchSendTask { await sendClipboardImageData(jpg, ext: "jpg", to: peer) }
+                return
+            }
+            if let img = pb.image, let png = img.pngData(), !png.isEmpty {
+                launchSendTask { await sendClipboardImageData(png, ext: "png", to: peer) }
+                return
+            }
+        }
+        if let str = pb.string, !str.isEmpty {
+            launchSendTask { await sendTextPayload(str, save: false, to: peer) }
             return
         }
-        launchSendTask { await sendTextPayload(str, save: false, to: peer) }
+        FerryHaptics.warning()
+        toast = FerryToast(kind: .error, message: "Clipboard is empty")
+    }
+
+    private func sendClipboardImageData(_ data: Data, ext: String, to peer: FerryPeer) async {
+        let stamp = Int(Date().timeIntervalSince1970)
+        let filename = "clipboard-image-\(stamp).\(ext)"
+        let dst = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ferry-clip-\(UUID().uuidString)-\(filename)")
+        do {
+            try data.write(to: dst, options: .atomic)
+        } catch {
+            showError("Could not stage clipboard image: \(error.localizedDescription)")
+            return
+        }
+        defer { try? FileManager.default.removeItem(at: dst) }
+
+        isSending = true
+        toast = nil
+        progress = TransferProgress(currentFile: filename, bytesSent: 0, totalBytes: Int64(data.count), itemIndex: 0, totalItems: 1)
+        waitingForApprovalOn = nil
+        let client = FerryClient(host: peer.host, port: peer.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 120)
+        activeClient = client
+        defer {
+            activeClient = nil
+            isSending = false
+            progress = nil
+            waitingForApprovalOn = nil
+        }
+        do {
+            let item = FerryUploadFile(url: dst, filename: filename, size: UInt64(data.count))
+            let res = try await client.sendFiles(
+                senderName: store.deviceName,
+                files: [item],
+                destination: destination,
+                onWaitingForApproval: {
+                    Task { @MainActor in self.waitingForApprovalOn = peer.name }
+                },
+                onProgress: { prog in
+                    Task { @MainActor in
+                        self.waitingForApprovalOn = nil
+                        self.progress = prog
+                    }
+                }
+            )
+            let trusted = adoptTrustedFleetIfPresent(res.receivedFleetToken)
+            let base = "Sent \(res.saved.first?.savedAs ?? filename) → \(peer.name)"
+            showSuccess(trusted ? "\(base) · Joined Fleet!" : base)
+        } catch let err as FerryClientError {
+            switch err {
+            case .cancelled:
+                toast = FerryToast(kind: .info, message: "Transfer cancelled")
+            case .pairingRequired:
+                showError(err.localizedDescription, pairAction: true)
+            default:
+                showError(err.localizedDescription)
+            }
+        } catch {
+            showError(error.localizedDescription)
+        }
     }
 
     private func sendTextPayload(_ text: String, save: Bool, to peer: FerryPeer) async {

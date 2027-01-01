@@ -17,6 +17,7 @@ import com.xorvo.ferry.FerryApp
 import com.xorvo.ferry.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
@@ -29,6 +30,7 @@ import java.io.File
  */
 class FerryReceiverService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var progressJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -38,40 +40,71 @@ class FerryReceiverService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            val app = application as FerryApp
-            app.server.stop()
-            app.discovery.unregisterAdvertisement()
-            stopForeground(STOP_FOREGROUND_REMOVE)
+        val app = application as FerryApp
+        if (intent == null || intent.action == ACTION_STOP) {
+            stopReceiverGracefully(app)
+            return START_NOT_STICKY
+        }
+
+        val initialNote = buildStatusNotification(app.store.deviceName, app.server.port.value, null)
+        val startedFg = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    STATUS_NOTIFICATION_ID,
+                    initialNote,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(STATUS_NOTIFICATION_ID, initialNote)
+            }
+            true
+        }.getOrDefault(false)
+
+        // Always keep the local receiver running while the app process is alive,
+        // even if Android denied foreground promotion (e.g. background start restriction).
+        app.server.start()
+        app.discovery.registerAdvertisement(app.server.port.value, app.server.isInvitingNow())
+
+        if (!startedFg) {
             stopSelf()
             return START_NOT_STICKY
         }
 
-        val app = application as FerryApp
-        val initialNote = buildStatusNotification(app.store.deviceName, app.server.port.value, null)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                STATUS_NOTIFICATION_ID,
-                initialNote,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(STATUS_NOTIFICATION_ID, initialNote)
-        }
-
-        app.server.start()
-        app.discovery.registerAdvertisement(app.server.port.value, app.server.isInvitingNow())
-
-        scope.launch {
-            app.server.incomingTransfer.collectLatest { progress ->
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(
-                    STATUS_NOTIFICATION_ID,
-                    buildStatusNotification(app.store.deviceName, app.server.port.value, progress)
-                )
+        if (progressJob?.isActive != true) {
+            progressJob = scope.launch {
+                app.server.incomingTransfer.collectLatest { progress ->
+                    runCatching {
+                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                        nm.notify(
+                            STATUS_NOTIFICATION_ID,
+                            buildStatusNotification(app.store.deviceName, app.server.port.value, progress)
+                        )
+                    }
+                }
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    // Android 15 (targetSdk 35) enforces a 6-hour limit on dataSync foreground services.
+    // Stopping cleanly inside onTimeout prevents ForegroundServiceDidNotStopInTimeException crashes.
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        val app = application as? FerryApp
+        if (app != null) {
+            stopReceiverGracefully(app)
+        } else {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf()
+        }
+    }
+
+    private fun stopReceiverGracefully(app: FerryApp) {
+        progressJob?.cancel()
+        progressJob = null
+        app.server.stop()
+        app.discovery.unregisterAdvertisement()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
     }
 
     override fun onDestroy() {
@@ -130,16 +163,27 @@ class FerryReceiverService : Service() {
 
         fun start(context: Context) {
             val i = Intent(context, FerryReceiverService::class.java).setAction(ACTION_START)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(i)
-            } else {
-                context.startService(i)
+            val started = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(i)
+                } else {
+                    context.startService(i)
+                }
+                true
+            }.getOrDefault(false)
+            if (!started) {
+                // Fallback: start the server in-process without crashing if Android denied FGS start.
+                val app = context.applicationContext as? FerryApp
+                app?.server?.start()
+                app?.refreshAdvertisement()
             }
         }
 
         fun stop(context: Context) {
-            val i = Intent(context, FerryReceiverService::class.java).setAction(ACTION_STOP)
-            context.startService(i)
+            runCatching {
+                val i = Intent(context, FerryReceiverService::class.java).setAction(ACTION_STOP)
+                context.startService(i)
+            }
         }
 
         fun ensureChannels(context: Context) {
@@ -186,8 +230,10 @@ class FerryReceiverService : Service() {
                 .setContentIntent(pi)
                 .build()
 
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.notify(rec.id.hashCode(), note)
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(rec.id.hashCode(), note)
+            }
         }
 
         fun postPendingOfferNotification(context: Context, offer: PendingIncomingOffer) {
@@ -207,8 +253,10 @@ class FerryReceiverService : Service() {
                 .setAutoCancel(true)
                 .setContentIntent(pi)
                 .build()
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.notify(offer.id.hashCode(), note)
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(offer.id.hashCode(), note)
+            }
         }
 
         fun postPendingJoinNotification(context: Context, req: PendingJoinRequestUi, fleetName: String) {
@@ -228,8 +276,10 @@ class FerryReceiverService : Service() {
                 .setAutoCancel(true)
                 .setContentIntent(pi)
                 .build()
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.notify(req.requestId.hashCode(), note)
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(req.requestId.hashCode(), note)
+            }
         }
 
         fun buildOpenIntent(context: Context, rec: ReceivedRecord): Intent? {

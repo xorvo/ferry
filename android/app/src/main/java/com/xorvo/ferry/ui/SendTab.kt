@@ -4,6 +4,11 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.util.UUID
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -199,6 +204,67 @@ fun SendTab(
             } finally {
                 activeClient = null
                 isSending = false
+                waitingApprovalOn = null
+            }
+        }
+    }
+
+    fun sendClipboardUrisTo(peer: FerryPeer, uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        activeJob?.cancel()
+        activeJob = scope.launch {
+            isSending = true
+            waitingApprovalOn = null
+            progress = TransferProgress("Staging clipboard…", 0L, 1L, 0.0, 0, uris.size)
+            val stagedFiles = mutableListOf<File>()
+            val client = FerryClient(
+                peer.host,
+                peer.port,
+                app.store.deviceId,
+                app.store.fleetKey,
+                120L,
+                FerryClient.socketFactoryForHost(context, peer.host)
+            )
+            activeClient = client
+            try {
+                // Stage clipboard content:// URIs into app cache immediately so transient
+                // clipboard provider grants stay readable across SHA-256 + upload passes.
+                val items = uris.mapIndexed { idx, uri ->
+                    stageClipboardUri(context, uri, idx, stagedFiles)
+                }
+                val res = client.sendFiles(
+                    senderName = app.store.deviceName,
+                    files = items,
+                    destination = destination,
+                    onWaitingForApproval = { waitingApprovalOn = peer.name },
+                    onProgress = { prog ->
+                        waitingApprovalOn = null
+                        progress = prog
+                    }
+                )
+                val paired = adoptFleetIfPresent(res.receivedFleetToken)
+                val base = if (res.saved.size == 1) {
+                    "Sent ${res.saved[0].savedAs} → ${peer.name}"
+                } else {
+                    "Sent ${res.saved.size} clipboard items → ${peer.name}"
+                }
+                onToast(FerryToast(FerryToast.Kind.SUCCESS, if (paired) "$base · Joined Fleet!" else base))
+            } catch (e: FerryClientException) {
+                when (e.code) {
+                    FerryClientException.Kind.CANCELLED ->
+                        onToast(FerryToast(FerryToast.Kind.INFO, "Transfer cancelled"))
+                    FerryClientException.Kind.PAIRING_REQUIRED ->
+                        onToast(FerryToast(FerryToast.Kind.ERROR, e.message, "Join Fleet", onOpenPairQr))
+                    else ->
+                        onToast(FerryToast(FerryToast.Kind.ERROR, e.message))
+                }
+            } catch (e: Exception) {
+                onToast(FerryToast(FerryToast.Kind.ERROR, e.message ?: "Could not read clipboard image"))
+            } finally {
+                stagedFiles.forEach { runCatching { it.delete() } }
+                activeClient = null
+                isSending = false
+                progress = null
                 waitingApprovalOn = null
             }
         }
@@ -425,11 +491,28 @@ fun SendTab(
                             },
                             onSendClipboard = {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                val text = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-                                if (text.isNullOrEmpty()) {
+                                val clip = cm.primaryClip
+                                if (clip == null || clip.itemCount == 0) {
                                     onToast(FerryToast(FerryToast.Kind.ERROR, "Clipboard is empty"))
                                 } else {
-                                    sendTextTo(peer, text, saveAsFile = false)
+                                    val uris = buildList {
+                                        for (i in 0 until clip.itemCount) {
+                                            clip.getItemAt(i)?.uri?.let { add(it) }
+                                        }
+                                    }
+                                    if (uris.isNotEmpty()) {
+                                        sendClipboardUrisTo(peer, uris)
+                                    } else {
+                                        val first = clip.getItemAt(0)
+                                        val text = first.text?.toString()
+                                            ?: first.htmlText
+                                            ?: first.coerceToText(context)?.toString()
+                                        if (text.isNullOrEmpty()) {
+                                            onToast(FerryToast(FerryToast.Kind.ERROR, "Clipboard is empty"))
+                                        } else {
+                                            sendTextTo(peer, text, saveAsFile = false)
+                                        }
+                                    }
                                 }
                             },
                             onComposeText = { showTextSheet = true }
@@ -525,16 +608,69 @@ fun buildUploadItemFromUri(context: Context, uri: Uri, index: Int): FerryUploadI
             total
         } ?: 0L
     }
-    val safeName = FerryValidation.sanitizeFilename(
-        name ?: uri.lastPathSegment ?: "item_${index + 1}.bin",
-        fallback = "item_${index + 1}.bin"
-    )
+    val mime = runCatching { cr.getType(uri) }.getOrNull()
+    val mimeExt = mime?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+        ?.takeIf { it.isNotBlank() }
+    val rawName = name ?: uri.lastPathSegment?.takeIf { it.isNotBlank() }
+    val fallbackName = if (mimeExt != null) "item_${index + 1}.$mimeExt" else "item_${index + 1}.bin"
+    val withExt = when {
+        rawName == null -> fallbackName
+        !rawName.contains('.') && mimeExt != null -> "$rawName.$mimeExt"
+        else -> rawName
+    }
+    val safeName = FerryValidation.sanitizeFilename(withExt, fallback = fallbackName)
     return FerryUploadItem(
         filename = safeName,
         size = size,
         openStream = {
             cr.openInputStream(uri) ?: throw java.io.IOException("Cannot open $safeName")
         }
+    )
+}
+
+private fun stageClipboardUri(
+    context: Context,
+    uri: Uri,
+    index: Int,
+    stagedOut: MutableList<File>
+): FerryUploadItem {
+    val cr = context.contentResolver
+    val mime = runCatching { cr.getType(uri) }.getOrNull()
+    val ext = mime?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+        ?.takeIf { it.isNotBlank() }
+        ?: if (mime?.startsWith("image/") == true) "png" else "bin"
+    var displayName: String? = null
+    runCatching {
+        cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) displayName = c.getString(idx)
+            }
+        }
+    }
+    val stamp = System.currentTimeMillis() / 1000L
+    val defaultName = if (mime?.startsWith("image/") == true) {
+        "clipboard-image-$stamp.$ext"
+    } else {
+        "clipboard-${index + 1}-$stamp.$ext"
+    }
+    val raw = displayName?.takeIf { it.isNotBlank() } ?: defaultName
+    val withExt = if (!raw.contains('.')) "$raw.$ext" else raw
+    val safeName = FerryValidation.sanitizeFilename(withExt, fallback = defaultName)
+
+    val tmp = File(context.cacheDir, "ferry-clip-${UUID.randomUUID()}-$safeName")
+    stagedOut.add(tmp)
+    val inp = cr.openInputStream(uri)
+        ?: throw java.io.IOException("Cannot read clipboard item ($safeName)")
+    inp.use { src ->
+        FileOutputStream(tmp).use { dst ->
+            src.copyTo(dst, 64 * 1024)
+        }
+    }
+    return FerryUploadItem(
+        filename = safeName,
+        size = tmp.length(),
+        openStream = { FileInputStream(tmp) }
     )
 }
 
@@ -734,7 +870,7 @@ private fun SendActionGrid(
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
             ActionTile(
                 title = "Clipboard",
-                subtitle = "Beam copied text",
+                subtitle = "Text or image",
                 icon = Icons.Rounded.ContentPaste,
                 primary = false,
                 enabled = enabled,
