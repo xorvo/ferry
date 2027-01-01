@@ -20,7 +20,7 @@ Apply these rules to user-facing features, protocol changes, receive policies, d
    - Distinguish Accept Once from Accept & Trust in Ask mode. Only the trust decision should return a Fleet token with a transfer approval.
    - Advertise `_ferry._tcp.local.` with `v=2`, `id`, `name`, `platform`, and `p` (policy). Preserve conditional fields `ts`, `fleet`, `fn`, `ap`, and `inv`.
    - Stream file content with bounded memory and verify SHA-256 receipts. Rust hashes during upload. Mobile senders use a separate streaming hash pass.
-3. **Keep UI polish consistent (follow the shared `xorvo-design` skill from `xorvo/skills` at `skills/xorvo-design/SKILL.md`, installed locally at `~/.agents/skills/xorvo-design/SKILL.md`):**
+3. **Keep UI polish consistent (follow the shared `xorvo-design` skill from `xorvo/setup` at `skills/xorvo-design/SKILL.md`, installed locally at `~/.agents/skills/xorvo-design/SKILL.md`):**
    - Obsidian (`#080908` dark / `#FDFEFB` light) + electric lime (`#C1FC4C` dark / `#366408` light) visual language and the shared sculpted Ferry icon (`ios/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png`).
    - macOS Menu Bar uses `NSStatusItem` + `NSPopover` (`400 × 486 pt`, anchored via `showBelowMenuItem`, never SwiftUI `MenuBarExtra(.window)`), continuous flat canvas, `21 pt` leading alignment, `5×5 pt` lime status squares, `2 pt` progress bars, and `XorvoRowButtonStyle` press edge feedback.
    - Non-blocking bottom status feedback on mobile (never cover device cards or top controls, always auto-dismiss).
