@@ -1208,8 +1208,8 @@ class FerryServer(
                         }
                     }
                     bos.flush()
+                    fos.fd.sync()
                 }
-                fos.fd.sync()
             }
         } catch (e: Exception) {
             tmpFile.delete()

@@ -20,8 +20,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedOutputStream
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicReference
@@ -247,6 +249,26 @@ class FerryProtocolTest {
             assertTrue(verified)
         } finally {
             tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun bufferedFileOutputStreamSyncBeforeCloseSucceeds() {
+        val tmpFile = File(System.getProperty("java.io.tmpdir"), "ferry-sync-test-${System.nanoTime()}.bin")
+        try {
+            val payload = ByteArray(128 * 1024) { (it % 251).toByte() }
+            FileOutputStream(tmpFile).use { fos ->
+                BufferedOutputStream(fos, 64 * 1024).use { bos ->
+                    bos.write(payload)
+                    bos.flush()
+                    // Must sync BEFORE BufferedOutputStream.close() closes the underlying FileOutputStream.
+                    fos.fd.sync()
+                }
+            }
+            assertEquals(payload.size.toLong(), tmpFile.length())
+            assertTrue(tmpFile.readBytes().contentEquals(payload))
+        } finally {
+            tmpFile.delete()
         }
     }
 }
