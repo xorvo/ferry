@@ -1,6 +1,8 @@
 package com.xorvo.ferry.core
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -41,7 +43,10 @@ class FerryDiscovery(
     @Volatile
     var localServerPort: Int = FerryConstants.DEFAULT_PORT
 
-    private val _peers = MutableStateFlow<List<FerryPeer>>(emptyList())
+    @Volatile
+    var isLocalServerRunning: Boolean = false
+
+    private val _peers = MutableStateFlow<List<FerryPeer>>(buildOfflineCachedPeers())
     val peers: StateFlow<List<FerryPeer>> = _peers.asStateFlow()
 
     private val _nearbyFleets = MutableStateFlow<List<DiscoveredFleet>>(emptyList())
@@ -70,19 +75,23 @@ class FerryDiscovery(
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {}
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                if (!serviceInfo.serviceType.contains("_ferry._tcp")) return
-                resolveService(serviceInfo)
+                runCatching {
+                    if (!serviceInfo.serviceType.contains("_ferry._tcp")) return
+                    resolveService(serviceInfo)
+                }
             }
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                val prefix = "${serviceInfo.serviceName}|"
-                var removed = false
-                for (k in nsdEndpoints.keys.toList()) {
-                    if (k.startsWith(prefix)) {
-                        nsdEndpoints.remove(k)
-                        removed = true
+                runCatching {
+                    val prefix = "${serviceInfo.serviceName}|"
+                    var removed = false
+                    for (k in nsdEndpoints.keys.toList()) {
+                        if (k.startsWith(prefix)) {
+                            nsdEndpoints.remove(k)
+                            removed = true
+                        }
                     }
+                    if (removed) scheduleDebouncedRefresh()
                 }
-                if (removed) scheduleDebouncedRefresh()
             }
             override fun onDiscoveryStopped(serviceType: String) {}
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
@@ -177,27 +186,33 @@ class FerryDiscovery(
                     activeInfoCallbacks.remove(svcName)
                 }
                 override fun onServiceUpdated(updated: NsdServiceInfo) {
-                    val port = updated.port
-                    if (port <= 0) return
-                    var addedAny = false
-                    for (addr in updated.hostAddresses) {
-                        if (addr is Inet4Address) {
-                            val host = addr.hostAddress?.substringBefore('%') ?: continue
-                            val via = if (FerryValidation.isTailscaleIp(host)) ReachVia.TAILSCALE else ReachVia.LAN
-                            nsdEndpoints["$svcName|$host:$port"] = Triple(host, port, via)
-                            addedAny = true
+                    runCatching {
+                        val port = updated.port
+                        if (port <= 0) return
+                        var changed = false
+                        for (addr in updated.hostAddresses) {
+                            if (addr is Inet4Address) {
+                                val host = addr.hostAddress?.substringBefore('%') ?: continue
+                                val via = if (FerryValidation.isTailscaleIp(host)) ReachVia.TAILSCALE else ReachVia.LAN
+                                val ep = Triple(host, port, via)
+                                if (nsdEndpoints.put("$svcName|$host:$port", ep) != ep) {
+                                    changed = true
+                                }
+                            }
                         }
-                    }
-                    // Also pick up Tailscale IP advertised in mDNS TXT (`ts=100.x.y.z`)
-                    updated.attributes["ts"]?.let { bytes ->
-                        val tsHost = String(bytes, Charsets.UTF_8).trim()
-                        if (FerryValidation.isTailscaleIp(tsHost)) {
-                            nsdEndpoints["$svcName|$tsHost:$port"] = Triple(tsHost, port, ReachVia.TAILSCALE)
-                            addedAny = true
+                        // Also pick up Tailscale IP advertised in mDNS TXT (`ts=100.x.y.z`)
+                        updated.attributes["ts"]?.let { bytes ->
+                            val tsHost = String(bytes, Charsets.UTF_8).trim()
+                            if (FerryValidation.isTailscaleIp(tsHost)) {
+                                val ep = Triple(tsHost, port, ReachVia.TAILSCALE)
+                                if (nsdEndpoints.put("$svcName|$tsHost:$port", ep) != ep) {
+                                    changed = true
+                                }
+                            }
                         }
-                    }
-                    if (addedAny) {
-                        scheduleDebouncedRefresh()
+                        if (changed) {
+                            scheduleDebouncedRefresh()
+                        }
                     }
                 }
                 override fun onServiceLost() {
@@ -269,15 +284,46 @@ class FerryDiscovery(
     }
 
     fun refresh() {
+        if (_peers.value.isEmpty()) {
+            val cached = buildOfflineCachedPeers()
+            if (cached.isNotEmpty()) _peers.value = cached
+        }
         probeJob?.cancel()
         _isScanning.value = true
         probeJob = scope.launch {
             try {
                 probeAllCandidates(allowDirectoryFollowUp = true)
+            } catch (_: Throwable) {
+                // Keep previously discovered/cached peers visible
             } finally {
                 _isScanning.value = false
             }
         }
+    }
+
+    private fun buildOfflineCachedPeers(): List<FerryPeer> {
+        val myId = store.deviceId
+        return store.current.cachedPeers.values
+            .filter { it.deviceId != myId }
+            .mapNotNull { cached ->
+                val first = cached.endpoints.firstOrNull() ?: return@mapNotNull null
+                val (h, p) = parseHostPort(first) ?: return@mapNotNull null
+                FerryPeer(
+                    deviceId = cached.deviceId,
+                    name = cached.name,
+                    platform = cached.platform,
+                    host = h,
+                    port = p,
+                    via = ReachVia.CACHED,
+                    fleetVerified = true,
+                    policy = FerryPolicy.ASK,
+                    inviting = false,
+                    online = false,
+                    folders = cached.folders.ifEmpty { listOf("Inbox") },
+                    temporary = cached.temporary
+                )
+            }
+            .sortedBy { it.name.lowercase() }
     }
 
     suspend fun probeAddress(raw: String): FerryPeer? {
@@ -349,25 +395,28 @@ class FerryDiscovery(
         val probed = candidates.values.map { (host, port, via) ->
             scope.async {
                 val wifiSf = FerryClient.socketFactoryForHost(context, host)
-                val primary = FerryClient(
+                // Try system default routing first (works over both Tailscale and LAN with Allow LAN access),
+                // then fall back to Wi-Fi-bound SocketFactory for LAN IPs when a Tailscale Exit Node swallows LAN.
+                var usedWifiSf = false
+                val defaultClient = FerryClient(
                     host = host,
                     port = port,
                     deviceId = myId,
                     fleetKey = fk,
-                    timeoutSec = 2L,
-                    socketFactory = wifiSf
+                    timeoutSec = 3L,
+                    socketFactory = null
                 )
-                val res = runCatching { primary.getInfo() }.getOrNull() ?: if (wifiSf != null) {
-                    // Fallback to system default routing if Wi-Fi bound socket was rejected by VPN policy
-                    val fallback = FerryClient(
+                val res = runCatching { defaultClient.getInfo() }.getOrNull() ?: if (wifiSf != null) {
+                    usedWifiSf = true
+                    val wifiClient = FerryClient(
                         host = host,
                         port = port,
                         deviceId = myId,
                         fleetKey = fk,
-                        timeoutSec = 2L,
-                        socketFactory = null
+                        timeoutSec = 3L,
+                        socketFactory = wifiSf
                     )
-                    runCatching { fallback.getInfo() }.getOrNull()
+                    runCatching { wifiClient.getInfo() }.getOrNull()
                 } else {
                     null
                 } ?: return@async null
@@ -390,7 +439,8 @@ class FerryDiscovery(
                     inviting = info.inviting,
                     online = true,
                     folders = info.folders,
-                    temporary = info.temporary
+                    temporary = info.temporary,
+                    useWifiSocketFactory = usedWifiSf
                 )
             }
         }.awaitAll().filterNotNull()
@@ -430,22 +480,30 @@ class FerryDiscovery(
         // Bidirectional Fleet peer directory sync (LAN + Tailscale IPs) so this phone
         // registers itself on the hub and learns about every other Fleet device (even if asleep).
         if (allowDirectoryFollowUp && fk != null) {
-            val verifiedPeer = byDevice.values.firstOrNull { it.fleetVerified && it.online }
+            val verifiedPeer = byDevice.values
+                .filter { it.fleetVerified && it.online }
+                .sortedWith(
+                    compareByDescending<FerryPeer> { it.platform == "macos" || it.platform == "linux" }
+                        .thenBy { it.via.priority }
+                )
+                .firstOrNull()
             if (verifiedPeer != null) {
                 val beforeSnapshot = store.current.cachedPeers.flatMap { (id, p) ->
                     p.endpoints.map { "$id|$it" }
                 }.toSet()
                 val outgoing = buildList {
-                    val selfEps = enumerateLocalLanAndTailscaleIps().map { "$it:$localServerPort" }
-                    if (selfEps.isNotEmpty()) {
-                        add(
-                            FleetPeerInfo(
-                                deviceId = myId,
-                                name = store.deviceName,
-                                platform = "android",
-                                endpoints = selfEps
+                    if (isLocalServerRunning) {
+                        val selfEps = enumerateLocalLanAndTailscaleIps(context).map { "$it:$localServerPort" }
+                        if (selfEps.isNotEmpty()) {
+                            add(
+                                FleetPeerInfo(
+                                    deviceId = myId,
+                                    name = store.deviceName,
+                                    platform = "android",
+                                    endpoints = selfEps
+                                )
                             )
-                        )
+                        }
                     }
                     for (cp in store.current.cachedPeers.values) {
                         if (cp.deviceId == myId || cp.endpoints.isEmpty()) continue
@@ -459,13 +517,16 @@ class FerryDiscovery(
                         )
                     }
                 }
+                val dirSf = if (verifiedPeer.useWifiSocketFactory) {
+                    FerryClient.socketFactoryForHost(context, verifiedPeer.host)
+                } else null
                 val dirClient = FerryClient(
                     host = verifiedPeer.host,
                     port = verifiedPeer.port,
                     deviceId = myId,
                     fleetKey = fk,
-                    timeoutSec = 2L,
-                    socketFactory = FerryClient.socketFactoryForHost(context, verifiedPeer.host)
+                    timeoutSec = 3L,
+                    socketFactory = dirSf
                 )
                 runCatching { dirClient.syncFleetPeers(outgoing) }.getOrNull()?.let { dir ->
                     store.mergeFleetPeers(dir)
@@ -539,12 +600,11 @@ class FerryDiscovery(
     }
 
     private fun localTailscaleIpv4(): String? =
-        enumerateLocalLanAndTailscaleIps().firstOrNull { FerryValidation.isTailscaleIp(it) }
+        enumerateLocalLanAndTailscaleIps(context).firstOrNull { FerryValidation.isTailscaleIp(it) }
 
     companion object {
-        private val IGNORED_IFACE_PREFIXES = listOf(
-            "rmnet", "ccmni", "clat", "v4-", "dummy", "pdp_ip",
-            "docker", "virbr", "br-", "veth", "cni", "flannel", "podman"
+        private val ALLOWED_LAN_IFACE_PREFIXES = listOf(
+            "wlan", "eth", "en", "ap", "wifi", "usb", "rndis"
         )
 
         fun isRoutablePeerHost(host: String): Boolean {
@@ -557,15 +617,42 @@ class FerryDiscovery(
             return FerryValidation.isTailscaleIp(host) || FerryValidation.isPrivateLanIp(host)
         }
 
-        fun enumerateLocalLanAndTailscaleIps(): List<String> = runCatching {
+        @Suppress("DEPRECATION")
+        fun enumerateLocalLanAndTailscaleIps(context: Context? = null): List<String> = runCatching {
             val lan = mutableListOf<String>()
             val ts = mutableListOf<String>()
-            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
+
+            // Prefer active Wi-Fi/Ethernet IPv4 from ConnectivityManager so cellular/IMS/VoWiFi
+            // 10.x.x.x interfaces (e.g. epdg/swlan/ipsec/rmnet) are never advertised as LAN.
+            if (context != null) {
+                runCatching {
+                    val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                    for (net in cm.allNetworks) {
+                        val caps = cm.getNetworkCapabilities(net) ?: continue
+                        val isLanTransport = (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) &&
+                            !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                        if (!isLanTransport) continue
+                        val lp = cm.getLinkProperties(net) ?: continue
+                        for (la in lp.linkAddresses) {
+                            val addr = la.address
+                            if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                                val h = addr.hostAddress ?: continue
+                                if (FerryValidation.isPrivateLanIp(h) && isRoutablePeerHost(h) && h !in lan) {
+                                    lan.add(h)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return lan.sorted()
             while (ifaces.hasMoreElements()) {
                 val iface = ifaces.nextElement()
                 if (!iface.isUp || iface.isLoopback) continue
                 val ifaceName = iface.name.lowercase()
-                val ignoredForLan = IGNORED_IFACE_PREFIXES.any { ifaceName.startsWith(it) }
+                val allowedForLan = ALLOWED_LAN_IFACE_PREFIXES.any { ifaceName.startsWith(it) }
                 val addrs = iface.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
@@ -573,7 +660,7 @@ class FerryDiscovery(
                     val h = addr.hostAddress ?: continue
                     if (FerryValidation.isTailscaleIp(h)) {
                         if (h !in ts) ts.add(h)
-                    } else if (!ignoredForLan && isRoutablePeerHost(h) && h !in lan) {
+                    } else if (lan.isEmpty() && allowedForLan && isRoutablePeerHost(h) && h !in lan) {
                         lan.add(h)
                     }
                 }

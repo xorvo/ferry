@@ -162,7 +162,7 @@ public final class FerryStore: ObservableObject {
         }
     }
 
-    public func mergeFleetPeers(_ resp: FleetPeersResponse) {
+    public func mergeFleetPeers(_ resp: FleetPeersResponse, authoritativeDeviceID: String? = nil) {
         let now = UInt64(Date().timeIntervalSince1970)
         mutate { st in
             if (st.fleetName ?? "").isEmpty && !resp.fleetName.isEmpty {
@@ -170,7 +170,8 @@ public final class FerryStore: ObservableObject {
             }
             for p in resp.peers where p.deviceID != st.deviceID && !p.endpoints.isEmpty {
                 var eps = p.endpoints
-                if let existing = st.cachedPeers[p.deviceID] {
+                let isAuthoritative = (authoritativeDeviceID != nil && p.deviceID == authoritativeDeviceID)
+                if !isAuthoritative, let existing = st.cachedPeers[p.deviceID] {
                     for e in existing.endpoints where !eps.contains(e) { eps.append(e) }
                 }
                 let clean = eps.filter { ep in

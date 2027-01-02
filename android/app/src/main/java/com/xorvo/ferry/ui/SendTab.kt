@@ -171,7 +171,7 @@ fun SendTab(
                 app.store.deviceId,
                 app.store.fleetKey,
                 15L,
-                FerryClient.socketFactoryForHost(context, peer.host)
+                if (peer.useWifiSocketFactory) FerryClient.socketFactoryForHost(context, peer.host) else null
             )
             activeClient = client
             try {
@@ -223,7 +223,7 @@ fun SendTab(
                 app.store.deviceId,
                 app.store.fleetKey,
                 120L,
-                FerryClient.socketFactoryForHost(context, peer.host)
+                if (peer.useWifiSocketFactory) FerryClient.socketFactoryForHost(context, peer.host) else null
             )
             activeClient = client
             try {
@@ -283,7 +283,7 @@ fun SendTab(
                 app.store.deviceId,
                 app.store.fleetKey,
                 120L,
-                FerryClient.socketFactoryForHost(context, peer.host)
+                if (peer.useWifiSocketFactory) FerryClient.socketFactoryForHost(context, peer.host) else null
             )
             activeClient = client
             try {

@@ -144,14 +144,16 @@ class FerryStore(private val context: Context) {
         }
     }
 
-    fun mergeFleetPeers(resp: FleetPeersResponse) {
+    fun mergeFleetPeers(resp: FleetPeersResponse, authoritativeDeviceId: String? = null) {
         val now = System.currentTimeMillis() / 1000L
         mutate { st ->
             var peers = st.cachedPeers
             for (p in resp.peers) {
                 if (p.deviceId == st.deviceId || p.endpoints.isEmpty()) continue
                 val existing = peers[p.deviceId]
-                val mergedEps = (p.endpoints + existing?.endpoints.orEmpty())
+                val isAuthoritative = authoritativeDeviceId != null && p.deviceId == authoritativeDeviceId
+                val rawEps = if (isAuthoritative) p.endpoints else (p.endpoints + existing?.endpoints.orEmpty())
+                val mergedEps = rawEps
                     .filter { ep ->
                         val host = ep.substringBeforeLast(':')
                         FerryDiscovery.isRoutablePeerHost(host)

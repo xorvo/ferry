@@ -129,6 +129,7 @@ public final class FerryServer: ObservableObject {
         sweepTimer = nil
         listener?.cancel()
         listener = nil
+        engine.closeAllConnections()
         isRunning = false
         statusMessage = "Stopped"
         UIApplication.shared.isIdleTimerDisabled = false
@@ -286,6 +287,7 @@ private final class ServerEngine {
     private var transfers: [String: ActiveTransfer] = [:]
     private var pendingOffers: [String: PendingOfferEntry] = [:]
     private var pendingJoins: [String: PendingJoinEntry] = [:]
+    private var activeReaders: [ObjectIdentifier: ConnectionReader] = [:]
     private var invite: ActiveInvite?
 
     func configure(
@@ -465,9 +467,30 @@ private final class ServerEngine {
     }
 
     func handleConnection(_ conn: NWConnection, queue: DispatchQueue) {
-        conn.start(queue: queue)
         let reader = ConnectionReader(conn: conn, engine: self)
+        let id = ObjectIdentifier(reader)
+        lock.lock()
+        activeReaders[id] = reader
+        lock.unlock()
+        conn.start(queue: queue)
         reader.start()
+    }
+
+    func releaseReader(_ reader: ConnectionReader) {
+        let id = ObjectIdentifier(reader)
+        lock.lock()
+        activeReaders.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    func closeAllConnections() {
+        lock.lock()
+        let readers = Array(activeReaders.values)
+        activeReaders.removeAll()
+        lock.unlock()
+        for r in readers {
+            r.close()
+        }
     }
 
     // MARK: Request Dispatch
@@ -612,9 +635,8 @@ private final class ServerEngine {
                     fleetVisible: store.fleetVisible,
                     peers: syncReq.peers
                 )
-                DispatchQueue.main.sync {
-                    store.mergeFleetPeers(incomingResp)
-                }
+                let senderID = headers["x-ferry-device-id"]
+                store.mergeFleetPeers(incomingResp, authoritativeDeviceID: senderID)
             }
             let resp = FleetPeersResponse(
                 fleetName: store.effectiveFleetName,
@@ -1481,6 +1503,7 @@ private final class ConnectionReader {
 
     private var activeStream: StreamState?
     private var pendingSimple: (method: String, target: String, headers: [String: String], contentLength: Int, keepAlive: Bool)?
+    private var closed = false
 
     init(conn: NWConnection, engine: ServerEngine) {
         self.conn = conn
@@ -1488,18 +1511,35 @@ private final class ConnectionReader {
     }
 
     func start() {
+        conn.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed, .cancelled:
+                self?.close()
+            default:
+                break
+            }
+        }
         readNext()
     }
 
+    func close() {
+        guard !closed else { return }
+        closed = true
+        abortStream()
+        conn.stateUpdateHandler = nil
+        conn.cancel()
+        engine.releaseReader(self)
+    }
+
     private func readNext() {
+        guard !closed else { return }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
+            guard let self, !self.closed else { return }
             if let data, !data.isEmpty {
                 self.handleIncoming(data)
             }
             if error != nil || isComplete {
-                self.abortStream()
-                self.conn.cancel()
+                self.close()
                 return
             }
             self.readNext()
@@ -1698,9 +1738,9 @@ private final class ConnectionReader {
 
     private func sendAndMaybeClose(_ resp: ServerEngine.HTTPResponse, keepAlive: Bool) {
         let data = resp.serialize(keepAlive: keepAlive)
-        conn.send(content: data, completion: .contentProcessed { [weak self] _ in
-            if !keepAlive {
-                self?.conn.cancel()
+        conn.send(content: data, completion: .contentProcessed { [weak self] err in
+            if err != nil || !keepAlive {
+                self?.close()
             }
         })
     }

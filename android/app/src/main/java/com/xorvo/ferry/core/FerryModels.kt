@@ -390,7 +390,8 @@ data class FerryPeer(
     val inviting: Boolean,
     val online: Boolean,
     val folders: List<String>,
-    val temporary: Boolean
+    val temporary: Boolean,
+    val useWifiSocketFactory: Boolean = false
 ) {
     val accessState: PeerAccessState
         get() = when {

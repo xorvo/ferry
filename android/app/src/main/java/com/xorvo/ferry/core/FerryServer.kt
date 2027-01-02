@@ -188,11 +188,17 @@ class FerryServer(
                     try {
                         val client = sock.accept() as SSLSocket
                         client.tcpNoDelay = true
-                        client.soTimeout = 120_000
-                        executor.execute { handleConnection(client) }
+                        client.soTimeout = 20_000
+                        executor.execute {
+                            try {
+                                handleConnection(client)
+                            } catch (_: Throwable) {
+                                // Client disconnected abruptly or non-TLS probe (e.g. Bonjour resolver)
+                            }
+                        }
                     } catch (_: SocketException) {
                         break
-                    } catch (_: Exception) {
+                    } catch (_: Throwable) {
                         // Continue accepting
                     }
                 }
@@ -216,7 +222,7 @@ class FerryServer(
     }
 
     fun refreshLocalIps() {
-        _localIps.value = FerryDiscovery.enumerateLocalLanAndTailscaleIps()
+        _localIps.value = FerryDiscovery.enumerateLocalLanAndTailscaleIps(context)
     }
 
     fun isInvitingNow(): Boolean = synchronized(inviteLock) {
@@ -376,39 +382,50 @@ class FerryServer(
     // MARK: - HTTP/1.1 Keep-Alive Request Handler
 
     private fun handleConnection(socket: SSLSocket) {
-        socket.use { sock ->
-            val input = BufferedInputStream(sock.inputStream, 64 * 1024)
-            val output = BufferedOutputStream(sock.outputStream, 64 * 1024)
-            while (_isRunning.value && !sock.isClosed) {
-                val requestLine = readAsciiLine(input) ?: break
-                if (requestLine.isEmpty()) continue
-                val parts = requestLine.split(' ')
-                if (parts.size < 2) break
-                val method = parts[0].uppercase()
-                val rawTarget = parts[1]
-                val qIdx = rawTarget.indexOf('?')
-                val path = if (qIdx >= 0) rawTarget.substring(0, qIdx) else rawTarget
-                val query = if (qIdx >= 0) rawTarget.substring(qIdx + 1) else null
+        try {
+            socket.use { sock ->
+                val input = BufferedInputStream(sock.inputStream, 64 * 1024)
+                val output = BufferedOutputStream(sock.outputStream, 64 * 1024)
+                while (_isRunning.value && !sock.isClosed) {
+                    val requestLine = readAsciiLine(input) ?: break
+                    if (requestLine.isEmpty()) continue
+                    val parts = requestLine.split(' ')
+                    if (parts.size < 2) break
+                    val method = parts[0].uppercase()
+                    val rawTarget = parts[1]
+                    val qIdx = rawTarget.indexOf('?')
+                    val path = if (qIdx >= 0) rawTarget.substring(0, qIdx) else rawTarget
+                    val query = if (qIdx >= 0) rawTarget.substring(qIdx + 1) else null
 
-                val headers = mutableMapOf<String, String>()
-                while (true) {
-                    val line = readAsciiLine(input) ?: return
-                    if (line.isEmpty()) break
-                    val colon = line.indexOf(':')
-                    if (colon > 0) {
-                        val k = line.substring(0, colon).trim().lowercase()
-                        val v = line.substring(colon + 1).trim()
-                        headers[k] = v
+                    val headers = mutableMapOf<String, String>()
+                    while (true) {
+                        val line = readAsciiLine(input) ?: return
+                        if (line.isEmpty()) break
+                        val colon = line.indexOf(':')
+                        if (colon > 0) {
+                            val k = line.substring(0, colon).trim().lowercase()
+                            val v = line.substring(colon + 1).trim()
+                            headers[k] = v
+                        }
                     }
+
+                    val contentLength = headers["content-length"]?.toLongOrNull() ?: 0L
+                    val closeConn = headers["connection"]?.equals("close", ignoreCase = true) == true
+                    if (method == "PUT") {
+                        runCatching { sock.soTimeout = 120_000 }
+                    }
+
+                    val (status, respJson) = route(method, path, query, headers, contentLength, input)
+                    writeJsonResponse(output, status, respJson, keepAlive = !closeConn)
+                    if (method == "PUT") {
+                        runCatching { sock.soTimeout = 20_000 }
+                    }
+                    if (closeConn) break
                 }
-
-                val contentLength = headers["content-length"]?.toLongOrNull() ?: 0L
-                val closeConn = headers["connection"]?.equals("close", ignoreCase = true) == true
-
-                val (status, respJson) = route(method, path, query, headers, contentLength, input)
-                writeJsonResponse(output, status, respJson, keepAlive = !closeConn)
-                if (closeConn) break
             }
+        } catch (_: Throwable) {
+            // Normal on abrupt client disconnect, keep-alive timeout, or raw TCP Bonjour probe
+            runCatching { socket.close() }
         }
     }
 
@@ -535,7 +552,8 @@ class FerryServer(
                             fleetName = store.effectiveFleetName,
                             fleetVisible = store.fleetVisible,
                             peers = syncReq.peers
-                        )
+                        ),
+                        authoritativeDeviceId = headers["x-ferry-device-id"]
                     )
                 }
             }

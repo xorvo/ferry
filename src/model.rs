@@ -430,6 +430,7 @@ impl PeerCache {
         self_device_id: &str,
         incoming: &[crate::protocol::FleetPeerInfo],
         now: u64,
+        authoritative_device_id: Option<&str>,
     ) -> Result<bool> {
         let lock = lock_file("peers.lock")?;
         lock.lock()?;
@@ -439,7 +440,7 @@ impl PeerCache {
             if info.device_id.is_empty() || info.device_id == self_device_id {
                 continue;
             }
-            let parsed_addrs: Vec<SocketAddr> = info
+            let mut parsed_addrs: Vec<SocketAddr> = info
                 .endpoints
                 .iter()
                 .filter_map(|e| e.parse::<SocketAddr>().ok())
@@ -448,9 +449,14 @@ impl PeerCache {
                     std::net::IpAddr::V6(_) => false,
                 })
                 .collect();
+            parsed_addrs
+                .sort_by_key(|sa| (crate::discovery::is_tailscale_ip(sa.ip()), sa.to_string()));
+            parsed_addrs.dedup();
+            parsed_addrs.truncate(8);
             if parsed_addrs.is_empty() {
                 continue;
             }
+            let is_authoritative = authoritative_device_id == Some(info.device_id.as_str());
             if let Some(existing) = cache.peers.get_mut(&info.device_id) {
                 if !info.name.is_empty() && existing.name != info.name {
                     existing.name = info.name.clone();
@@ -460,24 +466,31 @@ impl PeerCache {
                     existing.platform = info.platform.clone();
                     changed = true;
                 }
-                let before_len = existing.addrs.len();
-                existing.addrs.retain(|sa| match sa.ip() {
-                    std::net::IpAddr::V4(v4) => crate::discovery::is_routable_peer_ipv4(v4),
-                    std::net::IpAddr::V6(_) => false,
-                });
-                if existing.addrs.len() != before_len {
-                    changed = true;
-                }
-                for addr in parsed_addrs.into_iter().rev() {
-                    if !existing.addrs.contains(&addr) {
-                        existing.addrs.insert(0, addr);
+                if is_authoritative {
+                    if existing.addrs != parsed_addrs {
+                        existing.addrs = parsed_addrs;
                         changed = true;
                     }
+                } else {
+                    let before_len = existing.addrs.len();
+                    existing.addrs.retain(|sa| match sa.ip() {
+                        std::net::IpAddr::V4(v4) => crate::discovery::is_routable_peer_ipv4(v4),
+                        std::net::IpAddr::V6(_) => false,
+                    });
+                    if existing.addrs.len() != before_len {
+                        changed = true;
+                    }
+                    for addr in parsed_addrs.into_iter().rev() {
+                        if !existing.addrs.contains(&addr) {
+                            existing.addrs.insert(0, addr);
+                            changed = true;
+                        }
+                    }
+                    existing.addrs.sort_by_key(|sa| {
+                        (crate::discovery::is_tailscale_ip(sa.ip()), sa.to_string())
+                    });
+                    existing.addrs.truncate(8);
                 }
-                existing
-                    .addrs
-                    .sort_by_key(|sa| (crate::discovery::is_tailscale_ip(sa.ip()), sa.to_string()));
-                existing.addrs.truncate(8);
                 if existing.last_seen < now {
                     existing.last_seen = now;
                 }
@@ -488,7 +501,7 @@ impl PeerCache {
                         device_id: info.device_id.clone(),
                         name: info.name.clone(),
                         platform: info.platform.clone(),
-                        addrs: parsed_addrs.into_iter().take(8).collect(),
+                        addrs: parsed_addrs,
                         last_seen: now,
                         folders: vec!["Inbox".to_owned()],
                         temporary: true,

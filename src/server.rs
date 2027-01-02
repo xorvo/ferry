@@ -1467,8 +1467,17 @@ async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Response<Full
             Ok(v) => v,
             Err(r) => return r,
         };
+        let sender_id = headers
+            .get("x-ferry-device-id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty());
         let now = expiry::now().unwrap_or(0);
-        let _ = PeerCache::merge_fleet_peers(&state.identity.device_id, &sync_req.peers, now);
+        let _ = PeerCache::merge_fleet_peers(
+            &state.identity.device_id,
+            &sync_req.peers,
+            now,
+            sender_id,
+        );
         return handle_fleet_peers(&state, &cfg);
     }
 

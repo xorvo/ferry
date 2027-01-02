@@ -517,6 +517,35 @@ fn fleet_visibility_approver_and_request_to_join() {
                 .endpoints
                 .contains(&"100.93.157.121:7337".to_owned())
         );
+
+        // 8. Authoritative self-endpoint update: when Phone A later reports a new LAN IP,
+        // the hub replaces Phone A's stale endpoint instead of keeping dead IPs forever.
+        let resp_a2 = conn_a
+            .sync_fleet_peers(vec![ferry::protocol::FleetPeerInfo {
+                device_id: phone_a_id.clone(),
+                name: "Horvo iPhone".into(),
+                platform: "ios".into(),
+                endpoints: vec!["100.93.157.121:7337".into(), "192.168.50.133:7337".into()],
+            }])
+            .await
+            .unwrap();
+        let updated_a = resp_a2
+            .peers
+            .iter()
+            .find(|p| p.device_id == phone_a_id)
+            .expect("Phone A present after authoritative update");
+        assert!(
+            updated_a
+                .endpoints
+                .contains(&"192.168.50.133:7337".to_owned())
+        );
+        assert!(
+            !updated_a
+                .endpoints
+                .contains(&"192.168.50.88:7337".to_owned()),
+            "Stale endpoint should be replaced by authoritative self-update: {:?}",
+            updated_a.endpoints
+        );
     });
 }
 

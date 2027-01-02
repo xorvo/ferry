@@ -573,17 +573,20 @@ pub async fn discover_peers(
                 });
             }
             if let Some(&hub_addr) = verified_addrs.first()
-                && let Ok(mut conn) = ClientConn::connect(
-                    hub_addr,
-                    identity.device_id.clone(),
-                    Some(fk.clone()),
-                    Duration::from_secs(2),
-                )
+                && let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(3), async {
+                    let mut conn = ClientConn::connect(
+                        hub_addr,
+                        identity.device_id.clone(),
+                        Some(fk.clone()),
+                        Duration::from_secs(2),
+                    )
+                    .await?;
+                    conn.sync_fleet_peers(outgoing).await
+                })
                 .await
-                && let Ok(resp) = conn.sync_fleet_peers(outgoing).await
             {
                 let now = expiry::now().unwrap_or(0);
-                let _ = PeerCache::merge_fleet_peers(&identity.device_id, &resp.peers, now);
+                let _ = PeerCache::merge_fleet_peers(&identity.device_id, &resp.peers, now, None);
                 cache = PeerCache::read().unwrap_or_default();
             }
         }
@@ -642,12 +645,16 @@ pub async fn probe_one(
     my_device_id: &str,
     fleet_key: Option<FleetKey>,
 ) -> Result<(InfoResponse, bool)> {
-    let mut conn = ClientConn::connect(
-        addr,
-        my_device_id.to_owned(),
-        fleet_key,
-        Duration::from_millis(900),
-    )
-    .await?;
-    conn.get_info().await
+    tokio::time::timeout(Duration::from_millis(2000), async {
+        let mut conn = ClientConn::connect(
+            addr,
+            my_device_id.to_owned(),
+            fleet_key,
+            Duration::from_millis(1200),
+        )
+        .await?;
+        conn.get_info().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Probe timed out for {addr}"))?
 }

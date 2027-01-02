@@ -112,14 +112,21 @@ public final class FerryClient {
     private let stateLock = NSLock()
     private var isCancelledFlag = false
 
-    public init(host: String, port: UInt16, deviceID: String, fleetKey: FleetKey?, timeout: TimeInterval = 5) {
+    public init(
+        host: String,
+        port: UInt16,
+        deviceID: String,
+        fleetKey: FleetKey?,
+        timeout: TimeInterval = 5,
+        resourceTimeout: TimeInterval = 3600
+    ) {
         self.host = host
         self.port = port
         self.deviceID = deviceID
         self.fleetKey = fleetKey
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = timeout
-        cfg.timeoutIntervalForResource = 3600
+        cfg.timeoutIntervalForResource = resourceTimeout
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.waitsForConnectivity = false

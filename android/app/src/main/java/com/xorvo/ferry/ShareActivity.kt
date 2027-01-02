@@ -259,7 +259,9 @@ class ShareActivity : ComponentActivity() {
                                                 app.store.deviceId,
                                                 app.store.fleetKey,
                                                 120L,
-                                                FerryClient.socketFactoryForHost(this@ShareActivity, peer.host)
+                                                if (peer.useWifiSocketFactory) {
+                                                    FerryClient.socketFactoryForHost(this@ShareActivity, peer.host)
+                                                } else null
                                             )
                                             try {
                                                 if (sharedUris.isNotEmpty()) {

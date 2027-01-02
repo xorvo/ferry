@@ -18,6 +18,31 @@ public final class FerryDiscovery: ObservableObject {
 
     public init(store: FerryStore = .shared) {
         self.store = store
+        self.peers = Self.offlinePeersFromCache(store: store)
+    }
+
+    private static func offlinePeersFromCache(store: FerryStore) -> [FerryPeer] {
+        let myID = store.deviceID
+        var list: [FerryPeer] = []
+        for (_, cached) in store.state.cachedPeers where cached.deviceID != myID {
+            if let first = cached.endpoints.first, let (h, p) = parseHostPort(first) {
+                list.append(FerryPeer(
+                    deviceID: cached.deviceID,
+                    name: cached.name,
+                    platform: cached.platform,
+                    host: h,
+                    port: p,
+                    via: .cached,
+                    fleetVerified: true,
+                    policy: .ask,
+                    inviting: false,
+                    online: false,
+                    folders: cached.folders.isEmpty ? ["Inbox"] : cached.folders,
+                    temporary: cached.temporary
+                ))
+            }
+        }
+        return list.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
     public func start() {
@@ -97,7 +122,8 @@ public final class FerryDiscovery: ObservableObject {
             port: port,
             deviceID: store.deviceID,
             fleetKey: store.fleetKey,
-            timeout: 2.0
+            timeout: 3.0,
+            resourceTimeout: 4.0
         )
         guard let (info, verified, _) = try? await client.getInfo(),
               info.deviceID != store.deviceID else {
@@ -250,7 +276,8 @@ public final class FerryDiscovery: ObservableObject {
                         port: cand.port,
                         deviceID: myID,
                         fleetKey: fk,
-                        timeout: 1.5
+                        timeout: 3.0,
+                        resourceTimeout: 4.0
                     )
                     guard let (info, verified, _) = try? await client.getInfo(),
                           info.deviceID != myID else {
@@ -310,7 +337,14 @@ public final class FerryDiscovery: ObservableObject {
 
         // Bidirectional Fleet peer directory sync (LAN + Tailscale IPs) so every Fleet
         // device registers itself with the hub and learns about all other Fleet devices.
-        if allowDirectoryFollowUp, let fk, let firstVerified = byDevice.values.first(where: { $0.fleetVerified && $0.online }) {
+        // Prefer always-on desktop/Linux hubs first when available.
+        let verifiedPeers = byDevice.values.filter { $0.fleetVerified && $0.online }.sorted { a, b in
+            let aHub = (a.platform == "macos" || a.platform == "linux")
+            let bHub = (b.platform == "macos" || b.platform == "linux")
+            if aHub != bHub { return aHub }
+            return a.via < b.via
+        }
+        if allowDirectoryFollowUp, let fk, let firstVerified = verifiedPeers.first {
             let beforeSnapshot = Set(store.state.cachedPeers.flatMap { id, p in p.endpoints.map { "\(id)|\($0)" } })
             var outgoing: [FleetPeerInfo] = []
             let selfEps = FerryNet.localIPv4Addresses().map { "\($0):\(FerryConstants.defaultPort)" }
@@ -330,7 +364,14 @@ public final class FerryDiscovery: ObservableObject {
                     endpoints: cp.endpoints
                 ))
             }
-            let dirClient = FerryClient(host: firstVerified.host, port: firstVerified.port, deviceID: myID, fleetKey: fk, timeout: 2.0)
+            let dirClient = FerryClient(
+                host: firstVerified.host,
+                port: firstVerified.port,
+                deviceID: myID,
+                fleetKey: fk,
+                timeout: 3.0,
+                resourceTimeout: 4.0
+            )
             if let dir = try? await dirClient.syncFleetPeers(outgoing) {
                 store.mergeFleetPeers(dir)
                 let afterSnapshot = Set(store.state.cachedPeers.flatMap { id, p in p.endpoints.map { "\(id)|\($0)" } })

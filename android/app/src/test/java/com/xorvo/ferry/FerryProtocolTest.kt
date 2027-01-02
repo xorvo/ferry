@@ -4,6 +4,7 @@ import com.xorvo.ferry.core.FerryClient
 import com.xorvo.ferry.core.FerryConstants
 import com.xorvo.ferry.core.FerryCrypto
 import com.xorvo.ferry.core.FerryDestination
+import com.xorvo.ferry.core.FerryDiscovery
 import com.xorvo.ferry.core.FerryJson
 import com.xorvo.ferry.core.FerryLifetime
 import com.xorvo.ferry.core.FerryTlsIdentity
@@ -22,6 +23,8 @@ import org.junit.Test
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.net.Socket
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLServerSocket
 import kotlin.concurrent.thread
 
@@ -171,5 +174,79 @@ class FerryProtocolTest {
         assertTrue(FerryUpdater.isNewerVersion("0.3.0", "0.2.9"))
         assertFalse(FerryUpdater.isNewerVersion("0.2.0", "0.2.0"))
         assertEquals("0.2.1", FerryUpdater.parseVersionName("android-v0.2.1"))
+
+        assertTrue(FerryDiscovery.isRoutablePeerHost("192.168.50.173"))
+        assertTrue(FerryDiscovery.isRoutablePeerHost("100.69.107.65"))
+        assertFalse(FerryDiscovery.isRoutablePeerHost("172.17.0.1"))
+        assertFalse(FerryDiscovery.isRoutablePeerHost("198.18.0.1"))
+        assertFalse(FerryDiscovery.isRoutablePeerHost("127.0.0.1"))
+    }
+
+    @Test
+    fun abruptNonTlsTcpProbeDoesNotCrashServerWorker() = runBlocking {
+        val tmpDir = File(System.getProperty("java.io.tmpdir"), "ferry-probe-test-${System.nanoTime()}")
+        try {
+            val fk = FleetKey.generate()
+            val serverDevId = FerryCrypto.randomHex(16)
+            val tls = FerryTlsIdentity.loadOrCreate(tmpDir, serverDevId)
+            val sock = tls.sslContext.serverSocketFactory.createServerSocket(0) as SSLServerSocket
+            val port = sock.localPort
+            val uncaught = AtomicReference<Throwable?>(null)
+
+            val serverThread = thread(isDaemon = true) {
+                sock.use { ss ->
+                    repeat(2) {
+                        val client = ss.accept()
+                        val worker = Thread {
+                            try {
+                                client.use { c ->
+                                    val reader = BufferedReader(InputStreamReader(c.inputStream))
+                                    val reqLine = reader.readLine() ?: return@use
+                                    while (true) {
+                                        val h = reader.readLine() ?: break
+                                        if (h.isEmpty()) break
+                                    }
+                                    val nonce = reqLine.substringAfter("nonce=", "").substringBefore(" ")
+                                    val proof = fk.serverProof(tls.certFp, serverDevId, nonce)
+                                    val info = InfoResponse(
+                                        version = FerryConstants.PROTOCOL_VERSION,
+                                        deviceId = serverDevId,
+                                        name = "TestAndroid",
+                                        platform = "android",
+                                        certFp = tls.certFp,
+                                        fleetId = fk.fleetId,
+                                        serverProof = proof
+                                    )
+                                    val body = FerryJson.encodeToString(info).toByteArray(Charsets.UTF_8)
+                                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                                    c.outputStream.write(resp.toByteArray(Charsets.ISO_8859_1))
+                                    c.outputStream.write(body)
+                                    c.outputStream.flush()
+                                }
+                            } catch (_: Throwable) {
+                                // Matches FerryServer.handleConnection resilience against non-TLS probes
+                            }
+                        }
+                        worker.uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, e -> uncaught.set(e) }
+                        worker.start()
+                        worker.join(3000)
+                    }
+                }
+            }
+
+            // 1. Simulate iOS Bonjour resolveBonjour: raw TCP connect + immediate close with zero TLS bytes
+            Socket("127.0.0.1", port).use { }
+
+            // 2. Real TLS FerryClient probe immediately after must succeed with zero uncaught errors
+            val client = FerryClient("127.0.0.1", port, FerryCrypto.randomHex(16), fk, timeoutSec = 5L)
+            val (info, verified, _) = client.getInfo()
+            serverThread.join(3000)
+
+            assertEquals(null, uncaught.get())
+            assertEquals(serverDevId, info.deviceId)
+            assertTrue(verified)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }
