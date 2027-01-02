@@ -50,6 +50,7 @@ pub struct DiscoveredPeer {
     pub fleet_name: Option<String>,
     pub fleet_visible: bool,
     pub can_approve_joins: bool,
+    pub can_buffer: bool,
     pub ips: Vec<String>,
     pub policy: Policy,
     pub inviting: bool,
@@ -136,6 +137,7 @@ pub struct MdnsAdvParams<'a> {
     pub fleet_name: Option<&'a str>,
     pub fleet_visible: bool,
     pub can_approve_joins: bool,
+    pub can_buffer: bool,
     pub policy: Policy,
     pub inviting: bool,
 }
@@ -180,6 +182,9 @@ impl MdnsAdvertiser {
             }
             if p.can_approve_joins {
                 props.insert("ap".into(), "1".into());
+            }
+            if p.can_buffer {
+                props.insert("hub".into(), "1".into());
             }
         }
         if p.inviting {
@@ -501,6 +506,7 @@ pub async fn discover_peers(
             fleet_name: info.fleet_name.clone(),
             fleet_visible: info.fleet_visible,
             can_approve_joins: info.can_approve_joins,
+            can_buffer: info.can_buffer,
             ips: info.ips.clone(),
             policy: info.policy,
             inviting: info.inviting,
@@ -612,6 +618,7 @@ pub async fn discover_peers(
                         fleet_name: None,
                         fleet_visible: false,
                         can_approve_joins: false,
+                        can_buffer: false,
                         ips: cached.addrs.iter().map(|a| a.ip().to_string()).collect(),
                         policy: Policy::FleetOnly,
                         inviting: false,

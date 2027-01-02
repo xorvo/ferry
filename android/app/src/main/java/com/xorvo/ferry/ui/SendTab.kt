@@ -113,19 +113,25 @@ fun SendTab(
 
     val myDevices = remember(peers) { peers.filter { it.fleetVerified } }
     val nearbyPeers = remember(peers) { peers.filter { !it.fleetVerified && it.online } }
-    val onlinePeers = remember(peers) { peers.filter { it.online } }
+    val selectablePeers = remember(peers) {
+        peers.filter { p -> p.online || (p.fleetVerified && app.discovery.bestHub(p.deviceId) != null) }
+    }
     val hasFleet = state.fleetKeyHex != null
 
     var joiningFleet by remember { mutableStateOf<DiscoveredFleet?>(null) }
     var showCreateFleet by remember { mutableStateOf(false) }
 
     var selectedPeerId by remember { mutableStateOf<String?>(null) }
-    val selectedPeer = remember(selectedPeerId, state.lastPeerId, onlinePeers) {
-        selectedPeerId?.let { id -> onlinePeers.firstOrNull { it.deviceId == id } }
-            ?: state.lastPeerId?.let { id -> onlinePeers.firstOrNull { it.deviceId == id } }
-            ?: onlinePeers.firstOrNull { it.canSend }
-            ?: onlinePeers.firstOrNull()
+    val selectedPeer = remember(selectedPeerId, state.lastPeerId, selectablePeers) {
+        selectedPeerId?.let { id -> selectablePeers.firstOrNull { it.deviceId == id } }
+            ?: state.lastPeerId?.let { id -> selectablePeers.firstOrNull { it.deviceId == id } }
+            ?: selectablePeers.firstOrNull { it.online && it.canSend }
+            ?: selectablePeers.firstOrNull { it.online }
+            ?: selectablePeers.firstOrNull()
     }
+
+    fun hubFor(peer: FerryPeer): FerryPeer? =
+        if (peer.fleetVerified) app.discovery.bestHub(peer.deviceId) else null
 
     var destination by remember { mutableStateOf<FerryDestination>(FerryDestination.Inbox) }
     LaunchedEffect(selectedPeer?.deviceId) {
@@ -141,6 +147,7 @@ fun SendTab(
     var activeJob by remember { mutableStateOf<Job?>(null) }
     var waitingApprovalOn by remember { mutableStateOf<String?>(null) }
     var progress by remember { mutableStateOf<TransferProgress?>(null) }
+    var activeHubName by remember { mutableStateOf<String?>(null) }
 
     fun cancelActive() {
         activeClient?.cancel()
@@ -148,7 +155,22 @@ fun SendTab(
         activeClient = null
         waitingApprovalOn = null
         progress = null
+        activeHubName = null
         isSending = false
+    }
+
+    fun shouldFailoverToHub(e: Throwable): Boolean {
+        if (e is FerryClientException) {
+            return when (e.code) {
+                FerryClientException.Kind.CANCELLED,
+                FerryClientException.Kind.DECLINED,
+                FerryClientException.Kind.PAIRING_REQUIRED,
+                FerryClientException.Kind.HASH_MISMATCH,
+                FerryClientException.Kind.APPROVAL_TIMED_OUT -> false
+                else -> true
+            }
+        }
+        return e !is kotlinx.coroutines.CancellationException
     }
 
     fun adoptFleetIfPresent(token: String?): Boolean {
@@ -163,18 +185,39 @@ fun SendTab(
     fun sendTextTo(peer: FerryPeer, text: String, saveAsFile: Boolean) {
         activeJob?.cancel()
         activeJob = scope.launch {
+            val fallbackHub = hubFor(peer)
             isSending = true
             waitingApprovalOn = null
-            val client = FerryClient(
-                peer.host,
-                peer.port,
-                app.store.deviceId,
-                app.store.fleetKey,
-                15L,
-                if (peer.useWifiSocketFactory) FerryClient.socketFactoryForHost(context, peer.host) else null
-            )
-            activeClient = client
+            activeHubName = if (peer.online) null else fallbackHub?.name
             try {
+                if (!peer.online) {
+                    val hub = fallbackHub ?: run {
+                        onToast(FerryToast(FerryToast.Kind.ERROR, "${peer.name} is offline and no Fleet Hub is online"))
+                        return@launch
+                    }
+                    val hubClient = FerryClient(
+                        hub.host,
+                        hub.port,
+                        app.store.deviceId,
+                        app.store.fleetKey,
+                        15L,
+                        if (hub.useWifiSocketFactory) FerryClient.socketFactoryForHost(context, hub.host) else null
+                    )
+                    activeClient = hubClient
+                    hubClient.sendTextViaHub(peer.deviceId, peer.name, app.store.deviceName, text, destination, saveAsFile)
+                    onToast(FerryToast(FerryToast.Kind.SUCCESS, "Queued text on ${hub.name} for ${peer.name}"))
+                    return@launch
+                }
+
+                val client = FerryClient(
+                    peer.host,
+                    peer.port,
+                    app.store.deviceId,
+                    app.store.fleetKey,
+                    15L,
+                    if (peer.useWifiSocketFactory) FerryClient.socketFactoryForHost(context, peer.host) else null
+                )
+                activeClient = client
                 val res = client.sendText(
                     senderName = app.store.deviceName,
                     text = text,
@@ -190,21 +233,134 @@ fun SendTab(
                     else -> "Sent text to ${peer.name}"
                 }
                 onToast(FerryToast(FerryToast.Kind.SUCCESS, if (paired) "$base · Joined Fleet!" else base))
-            } catch (e: FerryClientException) {
-                when (e.code) {
-                    FerryClientException.Kind.CANCELLED ->
-                        onToast(FerryToast(FerryToast.Kind.INFO, "Transfer cancelled"))
-                    FerryClientException.Kind.PAIRING_REQUIRED ->
-                        onToast(FerryToast(FerryToast.Kind.ERROR, e.message, "Join Fleet", onOpenPairQr))
-                    else ->
-                        onToast(FerryToast(FerryToast.Kind.ERROR, e.message))
+            } catch (e: Throwable) {
+                if (shouldFailoverToHub(e) && fallbackHub != null) {
+                    activeHubName = fallbackHub.name
+                    waitingApprovalOn = null
+                    runCatching {
+                        val hubClient = FerryClient(
+                            fallbackHub.host,
+                            fallbackHub.port,
+                            app.store.deviceId,
+                            app.store.fleetKey,
+                            15L,
+                            if (fallbackHub.useWifiSocketFactory) FerryClient.socketFactoryForHost(context, fallbackHub.host) else null
+                        )
+                        activeClient = hubClient
+                        hubClient.sendTextViaHub(peer.deviceId, peer.name, app.store.deviceName, text, destination, saveAsFile)
+                    }.onSuccess {
+                        onToast(FerryToast(FerryToast.Kind.SUCCESS, "${peer.name} went offline — queued text on ${fallbackHub.name}"))
+                        return@launch
+                    }.onFailure { hubErr ->
+                        onToast(FerryToast(FerryToast.Kind.ERROR, hubErr.message ?: "Hub buffer failed"))
+                        return@launch
+                    }
                 }
-            } catch (e: Exception) {
-                onToast(FerryToast(FerryToast.Kind.ERROR, e.message ?: "Send failed"))
+                when (e) {
+                    is FerryClientException -> when (e.code) {
+                        FerryClientException.Kind.CANCELLED ->
+                            onToast(FerryToast(FerryToast.Kind.INFO, "Transfer cancelled"))
+                        FerryClientException.Kind.PAIRING_REQUIRED ->
+                            onToast(FerryToast(FerryToast.Kind.ERROR, e.message, "Join Fleet", onOpenPairQr))
+                        else ->
+                            onToast(FerryToast(FerryToast.Kind.ERROR, e.message))
+                    }
+                    else -> onToast(FerryToast(FerryToast.Kind.ERROR, e.message ?: "Send failed"))
+                }
             } finally {
                 activeClient = null
                 isSending = false
                 waitingApprovalOn = null
+                activeHubName = null
+            }
+        }
+    }
+
+    suspend fun executeFileItemsSend(peer: FerryPeer, items: List<FerryUploadItem>) {
+        val fallbackHub = hubFor(peer)
+        val totalBytes = items.sumOf { it.size }.coerceAtLeast(1L)
+        activeHubName = if (peer.online) null else fallbackHub?.name
+
+        if (!peer.online) {
+            val hub = fallbackHub ?: run {
+                onToast(FerryToast(FerryToast.Kind.ERROR, "${peer.name} is offline and no Fleet Hub is online"))
+                return
+            }
+            val hubClient = FerryClient(
+                hub.host,
+                hub.port,
+                app.store.deviceId,
+                app.store.fleetKey,
+                120L,
+                if (hub.useWifiSocketFactory) FerryClient.socketFactoryForHost(context, hub.host) else null
+            )
+            activeClient = hubClient
+            val res = hubClient.sendFilesViaHub(
+                targetDeviceId = peer.deviceId,
+                targetName = peer.name,
+                senderName = app.store.deviceName,
+                files = items,
+                destination = destination,
+                onProgress = { prog -> progress = prog }
+            )
+            val label = if (res.saved.size == 1) res.saved[0].savedAs else "${res.saved.size} files"
+            onToast(FerryToast(FerryToast.Kind.SUCCESS, "Queued $label on ${hub.name} for ${peer.name}"))
+            return
+        }
+
+        val client = FerryClient(
+            peer.host,
+            peer.port,
+            app.store.deviceId,
+            app.store.fleetKey,
+            120L,
+            if (peer.useWifiSocketFactory) FerryClient.socketFactoryForHost(context, peer.host) else null
+        )
+        activeClient = client
+        try {
+            val res = client.sendFiles(
+                senderName = app.store.deviceName,
+                files = items,
+                destination = destination,
+                onWaitingForApproval = { waitingApprovalOn = peer.name },
+                onProgress = { prog ->
+                    waitingApprovalOn = null
+                    progress = prog
+                }
+            )
+            val paired = adoptFleetIfPresent(res.receivedFleetToken)
+            val base = if (res.saved.size == 1) {
+                "Sent ${res.saved[0].savedAs} → ${peer.name}"
+            } else {
+                "Sent ${res.saved.size} files → ${peer.name}"
+            }
+            onToast(FerryToast(FerryToast.Kind.SUCCESS, if (paired) "$base · Joined Fleet!" else base))
+        } catch (e: Throwable) {
+            if (shouldFailoverToHub(e) && fallbackHub != null) {
+                activeHubName = fallbackHub.name
+                waitingApprovalOn = null
+                progress = TransferProgress("Switching to hub ${fallbackHub.name}…", 0L, totalBytes, 0.0, 0, items.size)
+                val hubClient = FerryClient(
+                    fallbackHub.host,
+                    fallbackHub.port,
+                    app.store.deviceId,
+                    app.store.fleetKey,
+                    120L,
+                    if (fallbackHub.useWifiSocketFactory) FerryClient.socketFactoryForHost(context, fallbackHub.host) else null
+                )
+                activeClient = hubClient
+                val res = hubClient.sendFilesViaHub(
+                    targetDeviceId = peer.deviceId,
+                    targetName = peer.name,
+                    senderName = app.store.deviceName,
+                    files = items,
+                    destination = destination,
+                    onProgress = { prog -> progress = prog }
+                )
+                val label = if (res.saved.size == 1) res.saved[0].savedAs else "${res.saved.size} files"
+                onToast(FerryToast(FerryToast.Kind.SUCCESS, "${peer.name} went offline — buffered $label on ${fallbackHub.name}"))
+            } else {
+                throw e
             }
         }
     }
@@ -217,38 +373,11 @@ fun SendTab(
             waitingApprovalOn = null
             progress = TransferProgress("Staging clipboard…", 0L, 1L, 0.0, 0, uris.size)
             val stagedFiles = mutableListOf<File>()
-            val client = FerryClient(
-                peer.host,
-                peer.port,
-                app.store.deviceId,
-                app.store.fleetKey,
-                120L,
-                if (peer.useWifiSocketFactory) FerryClient.socketFactoryForHost(context, peer.host) else null
-            )
-            activeClient = client
             try {
-                // Stage clipboard content:// URIs into app cache immediately so transient
-                // clipboard provider grants stay readable across SHA-256 + upload passes.
                 val items = uris.mapIndexed { idx, uri ->
                     stageClipboardUri(context, uri, idx, stagedFiles)
                 }
-                val res = client.sendFiles(
-                    senderName = app.store.deviceName,
-                    files = items,
-                    destination = destination,
-                    onWaitingForApproval = { waitingApprovalOn = peer.name },
-                    onProgress = { prog ->
-                        waitingApprovalOn = null
-                        progress = prog
-                    }
-                )
-                val paired = adoptFleetIfPresent(res.receivedFleetToken)
-                val base = if (res.saved.size == 1) {
-                    "Sent ${res.saved[0].savedAs} → ${peer.name}"
-                } else {
-                    "Sent ${res.saved.size} clipboard items → ${peer.name}"
-                }
-                onToast(FerryToast(FerryToast.Kind.SUCCESS, if (paired) "$base · Joined Fleet!" else base))
+                executeFileItemsSend(peer, items)
             } catch (e: FerryClientException) {
                 when (e.code) {
                     FerryClientException.Kind.CANCELLED ->
@@ -266,6 +395,7 @@ fun SendTab(
                 isSending = false
                 progress = null
                 waitingApprovalOn = null
+                activeHubName = null
             }
         }
     }
@@ -277,36 +407,11 @@ fun SendTab(
             isSending = true
             waitingApprovalOn = null
             progress = TransferProgress("Preparing files…", 0L, 1L, 0.0, 0, uris.size)
-            val client = FerryClient(
-                peer.host,
-                peer.port,
-                app.store.deviceId,
-                app.store.fleetKey,
-                120L,
-                if (peer.useWifiSocketFactory) FerryClient.socketFactoryForHost(context, peer.host) else null
-            )
-            activeClient = client
             try {
                 val items = uris.mapIndexed { idx, uri ->
                     buildUploadItemFromUri(context, uri, idx)
                 }
-                val res = client.sendFiles(
-                    senderName = app.store.deviceName,
-                    files = items,
-                    destination = destination,
-                    onWaitingForApproval = { waitingApprovalOn = peer.name },
-                    onProgress = { prog ->
-                        waitingApprovalOn = null
-                        progress = prog
-                    }
-                )
-                val paired = adoptFleetIfPresent(res.receivedFleetToken)
-                val base = if (res.saved.size == 1) {
-                    "Sent ${res.saved[0].savedAs} → ${peer.name}"
-                } else {
-                    "Sent ${res.saved.size} files → ${peer.name}"
-                }
-                onToast(FerryToast(FerryToast.Kind.SUCCESS, if (paired) "$base · Joined Fleet!" else base))
+                executeFileItemsSend(peer, items)
             } catch (e: FerryClientException) {
                 when (e.code) {
                     FerryClientException.Kind.CANCELLED ->
@@ -323,6 +428,7 @@ fun SendTab(
                 isSending = false
                 progress = null
                 waitingApprovalOn = null
+                activeHubName = null
             }
         }
     }
@@ -380,9 +486,16 @@ fun SendTab(
 
             if (progress != null) {
                 val p = progress!!
+                val hub = activeHubName
+                val title = when {
+                    hub != null && p.totalItems > 1 -> "Buffering on $hub (${p.itemIndex + 1}/${p.totalItems})"
+                    hub != null -> "Buffering on $hub"
+                    p.totalItems > 1 -> "Sending ${p.itemIndex + 1} of ${p.totalItems}"
+                    else -> "Sending"
+                }
                 item {
                     FerryProgressCard(
-                        title = if (p.totalItems > 1) "Sending ${p.itemIndex + 1} of ${p.totalItems}" else "Sending",
+                        title = title,
                         subtitle = p.currentFile,
                         fraction = p.fraction,
                         detailLeft = "${FerryValidation.humanBytes(p.bytesSent)} / ${FerryValidation.humanBytes(p.totalBytes)}",
@@ -423,9 +536,11 @@ fun SendTab(
                     }
                     items(myDevices.size, key = { myDevices[it].deviceId }) { idx ->
                         val peer = myDevices[idx]
+                        val fallbackHub = if (!peer.online) hubFor(peer) else null
                         DeviceCard(
                             peer = peer,
-                            isSelected = peer.online && selectedPeer?.deviceId == peer.deviceId,
+                            fallbackHubName = fallbackHub?.name,
+                            isSelected = (peer.online || fallbackHub != null) && selectedPeer?.deviceId == peer.deviceId,
                             onSelect = {
                                 selectedPeerId = peer.deviceId
                                 app.store.setLastPeerId(peer.deviceId)
@@ -446,6 +561,7 @@ fun SendTab(
                         val peer = nearbyPeers[idx]
                         DeviceCard(
                             peer = peer,
+                            fallbackHubName = null,
                             isSelected = peer.online && selectedPeer?.deviceId == peer.deviceId,
                             onSelect = {
                                 selectedPeerId = peer.deviceId
@@ -480,6 +596,7 @@ fun SendTab(
                     item {
                         SendActionGrid(
                             peer = peer,
+                            offlineHubName = if (!peer.online) hubFor(peer)?.name else null,
                             enabled = !isSending,
                             onPickMedia = {
                                 mediaPicker.launch(
@@ -677,11 +794,14 @@ private fun stageClipboardUri(
 @Composable
 private fun DeviceCard(
     peer: FerryPeer,
+    fallbackHubName: String?,
     isSelected: Boolean,
     onSelect: () -> Unit,
     onOpenPin: () -> Unit
 ) {
+    val isSelectable = peer.online || fallbackHubName != null
     val border = when {
+        isSelected && fallbackHubName != null -> FerryColors.Cyan.copy(alpha = 0.55f)
         isSelected && peer.accessState == PeerAccessState.LOCKED -> FerryColors.Amber.copy(alpha = 0.55f)
         isSelected -> FerryColors.Lime.copy(alpha = 0.55f)
         else -> FerryColors.Hairline
@@ -699,9 +819,9 @@ private fun DeviceCard(
         border = BorderStroke(if (isSelected) 1.25.dp else 1.dp, border),
         modifier = Modifier
             .fillMaxWidth()
-            .alpha(if (peer.online) 1f else 0.6f)
+            .alpha(if (isSelectable) 1f else 0.6f)
             .clip(RoundedCornerShape(16.dp))
-            .clickable(enabled = peer.online, onClick = onSelect)
+            .clickable(enabled = isSelectable, onClick = onSelect)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -713,13 +833,28 @@ private fun DeviceCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = peer.name,
-                        color = if (peer.online) FerryColors.Ink else FerryColors.Sub,
+                        color = if (isSelectable) FerryColors.Ink else FerryColors.Sub,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 15.5.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (peer.online && peer.fleetVerified && peer.canBuffer) {
+                        Spacer(Modifier.width(6.dp))
+                        Surface(
+                            color = FerryColors.Cyan.copy(alpha = 0.16f),
+                            shape = CircleShape
+                        ) {
+                            Text(
+                                text = "HUB",
+                                color = FerryColors.Cyan,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                     if (peer.inviting) {
                         Spacer(Modifier.width(6.dp))
                         Surface(
@@ -741,29 +876,41 @@ private fun DeviceCard(
                 }
                 Spacer(Modifier.height(2.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = if (peer.online) peer.accessState.label else "Offline",
-                        color = statusColor,
-                        fontSize = 12.sp
-                    )
-                    Text(" · ", color = FerryColors.Sub.copy(alpha = 0.5f), fontSize = 12.sp)
-                    Text(
-                        text = peer.via.label,
-                        color = if (peer.via == ReachVia.TAILSCALE) FerryColors.Cyan else FerryColors.Sub,
-                        fontSize = 12.sp
-                    )
-                    Text(
-                        text = " · ${peer.host}",
-                        color = FerryColors.Sub.copy(alpha = 0.8f),
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    if (fallbackHubName != null) {
+                        Text("Offline", color = FerryColors.Sub, fontSize = 12.sp)
+                        Text(" · ", color = FerryColors.Sub.copy(alpha = 0.5f), fontSize = 12.sp)
+                        Text(
+                            text = "Via hub $fallbackHubName",
+                            color = FerryColors.Cyan,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    } else {
+                        Text(
+                            text = if (peer.online) peer.accessState.label else "Offline",
+                            color = statusColor,
+                            fontSize = 12.sp
+                        )
+                        Text(" · ", color = FerryColors.Sub.copy(alpha = 0.5f), fontSize = 12.sp)
+                        Text(
+                            text = peer.via.label,
+                            color = if (peer.via == ReachVia.TAILSCALE) FerryColors.Cyan else FerryColors.Sub,
+                            fontSize = 12.sp
+                        )
+                        Text(
+                            text = " · ${peer.host}",
+                            color = FerryColors.Sub.copy(alpha = 0.8f),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
-            if (peer.online) {
+            if (isSelectable) {
                 Spacer(Modifier.width(6.dp))
-                if (peer.accessState == PeerAccessState.LOCKED) {
+                if (peer.online && peer.accessState == PeerAccessState.LOCKED) {
                     Icon(
                         Icons.Rounded.Lock,
                         contentDescription = "Locked",
@@ -774,7 +921,7 @@ private fun DeviceCard(
                     Icon(
                         Icons.Rounded.CheckCircle,
                         contentDescription = "Selected",
-                        tint = FerryColors.Lime,
+                        tint = if (fallbackHubName != null) FerryColors.Cyan else FerryColors.Lime,
                         modifier = Modifier.size(22.dp)
                     )
                 }
@@ -839,6 +986,7 @@ private fun DestinationStrip(
 @Composable
 private fun SendActionGrid(
     peer: FerryPeer,
+    offlineHubName: String?,
     enabled: Boolean,
     onPickMedia: () -> Unit,
     onPickFiles: () -> Unit,
@@ -846,7 +994,24 @@ private fun SendActionGrid(
     onComposeText: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        SectionHeader("Send to ${peer.name}")
+        SectionHeader(
+            if (offlineHubName != null) "Buffer for ${peer.name}" else "Send to ${peer.name}",
+            offlineHubName?.let { "Via hub $it" }
+        )
+        if (offlineHubName != null) {
+            Surface(
+                color = FerryColors.Cyan.copy(alpha = 0.10f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "${peer.name} is offline. Transfers buffer on $offlineHubName and deliver automatically once ${peer.name} reconnects.",
+                    color = FerryColors.Sub,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                )
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
             ActionTile(
                 title = "Photos & Videos",

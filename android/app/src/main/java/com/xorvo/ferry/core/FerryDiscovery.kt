@@ -55,6 +55,18 @@ class FerryDiscovery(
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
 
+    var onHubsDiscovered: ((List<FerryPeer>) -> Unit)? = null
+
+    fun bestHub(excludingDeviceId: String): FerryPeer? =
+        _peers.value
+            .filter { it.online && it.fleetVerified && it.canBuffer && it.deviceId != excludingDeviceId }
+            .sortedWith(
+                compareByDescending<FerryPeer> { it.platform == "macos" || it.platform == "linux" }
+                    .thenBy { it.via.priority }
+                    .thenBy { it.name.lowercase() }
+            )
+            .firstOrNull()
+
     // Keyed by "serviceName|host:port" so a single service can provide BOTH LAN and Tailscale IPs
     private val nsdEndpoints = ConcurrentHashMap<String, Triple<String, Int, ReachVia>>()
     private val activeInfoCallbacks = ConcurrentHashMap<String, Any>()
@@ -351,6 +363,7 @@ class FerryDiscovery(
             fleetName = info.fleetName,
             fleetVisible = info.fleetVisible,
             canApproveJoins = info.canApproveJoins,
+            canBuffer = info.canBuffer,
             ips = info.ips,
             policy = info.policy,
             inviting = info.inviting,
@@ -574,6 +587,11 @@ class FerryDiscovery(
                 .thenBy { it.name.lowercase() }
         )
         _peers.value = sorted
+
+        val onlineHubs = sorted.filter { it.online && it.fleetVerified && it.canBuffer }
+        if (onlineHubs.isNotEmpty()) {
+            onHubsDiscovered?.invoke(onlineHubs)
+        }
 
         // Group visible nearby Fleets (excluding the fleet we already belong to)
         val myFleetId = fk?.fleetId

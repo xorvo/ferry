@@ -11,7 +11,8 @@ use crate::{
     protocol::{
         CommitItem, CommitRequest, CommitResponse, ErrorResponse, FleetBundle, FleetJoinRequest,
         FleetJoinRequestResponse, FleetJoinStatusResponse, FleetPeerInfo, FleetPeersResponse,
-        FleetPeersSyncRequest, InfoResponse, ItemUploadResponse, JoinFinishRequest,
+        FleetPeersSyncRequest, HubCommitResponse, HubOfferRequest, HubOfferResponse,
+        HubPendingResponse, InfoResponse, ItemUploadResponse, JoinFinishRequest,
         JoinFinishResponse, JoinStartRequest, JoinStartResponse, OfferItem, OfferKind,
         OfferRequest, OfferResponse, PROTOCOL_VERSION, SavedItem, TransferStatusResponse,
     },
@@ -420,6 +421,7 @@ impl ClientConn {
             for (index, item) in payload.files.into_iter().enumerate() {
                 let sha256 = self
                     .upload_one_file(
+                        "/v2/transfers",
                         &transfer_id,
                         &upload_token,
                         index,
@@ -477,6 +479,7 @@ impl ClientConn {
     #[allow(clippy::too_many_arguments)]
     async fn upload_one_file(
         &mut self,
+        uri_prefix: &str,
         transfer_id: &str,
         upload_token: &str,
         index: usize,
@@ -534,7 +537,7 @@ impl ClientConn {
             remaining: expected_size,
         }
         .boxed();
-        let uri = format!("/v2/transfers/{transfer_id}/items/{index}");
+        let uri = format!("{uri_prefix}/{transfer_id}/items/{index}");
         let (status, resp_body) = self
             .send_request(
                 Method::PUT,
@@ -634,6 +637,257 @@ impl ClientConn {
             .send_request(Method::GET, "/v2/fleet/peers", empty_body(), None, None)
             .await?;
         Self::parse_json_or_err(status, &body)
+    }
+
+    pub async fn send_text_via_hub(
+        &mut self,
+        target_device_id: &str,
+        target_name: &str,
+        sender_name: &str,
+        text: String,
+        destination: Destination,
+        save: bool,
+    ) -> Result<HubOfferResponse> {
+        let offer = HubOfferRequest {
+            target_device_id: target_device_id.to_owned(),
+            target_name: target_name.to_owned(),
+            sender_name: sender_name.to_owned(),
+            destination,
+            kind: OfferKind::Text,
+            root_name: None,
+            empty_dirs: Vec::new(),
+            items: Vec::new(),
+            text: Some(text),
+            save,
+        };
+        let (status, body) = self
+            .send_request(
+                Method::POST,
+                "/v2/hub/offers",
+                json_body(&offer)?,
+                Some("application/json"),
+                None,
+            )
+            .await?;
+        Self::parse_json_or_err(status, &body)
+    }
+
+    pub async fn send_payload_via_hub(
+        &mut self,
+        target_device_id: &str,
+        target_name: &str,
+        sender_name: &str,
+        payload: PreparedPayload,
+        destination: Destination,
+        show_progress: bool,
+    ) -> Result<HubCommitResponse> {
+        let total_bytes = payload.total_bytes;
+        let offer = HubOfferRequest {
+            target_device_id: target_device_id.to_owned(),
+            target_name: target_name.to_owned(),
+            sender_name: sender_name.to_owned(),
+            destination,
+            kind: payload.kind,
+            root_name: payload.root_name.clone(),
+            empty_dirs: payload.empty_dirs.clone(),
+            items: payload
+                .files
+                .iter()
+                .map(|f| OfferItem {
+                    path: f.rel_path.clone(),
+                    size: f.size,
+                })
+                .collect(),
+            text: None,
+            save: false,
+        };
+        let (status, body) = self
+            .send_request(
+                Method::POST,
+                "/v2/hub/offers",
+                json_body(&offer)?,
+                Some("application/json"),
+                None,
+            )
+            .await?;
+        let resp: HubOfferResponse = Self::parse_json_or_err(status, &body)?;
+        let (bundle_id, upload_token) = match resp {
+            HubOfferResponse::Accepted {
+                bundle_id,
+                upload_token,
+                ..
+            } => (bundle_id, upload_token),
+            HubOfferResponse::Queued {
+                bundle_id,
+                expires_at,
+            } => {
+                return Ok(HubCommitResponse {
+                    status: "queued".to_owned(),
+                    bundle_id,
+                    expires_at,
+                    saved: Vec::new(),
+                });
+            }
+        };
+
+        let progress = Arc::new(AtomicU64::new(0));
+        let started = Instant::now();
+        let is_tty = show_progress && io::stderr().is_terminal();
+        let mut committed_items = Vec::with_capacity(payload.files.len());
+
+        let upload_res: Result<()> = async {
+            for (index, item) in payload.files.into_iter().enumerate() {
+                let sha256 = self
+                    .upload_one_file(
+                        "/v2/hub/bundles",
+                        &bundle_id,
+                        &upload_token,
+                        index,
+                        item,
+                        progress.clone(),
+                        total_bytes,
+                        started,
+                        is_tty,
+                    )
+                    .await?;
+                committed_items.push(CommitItem { index, sha256 });
+            }
+            Ok(())
+        }
+        .await;
+
+        if is_tty {
+            eprint!("\r\x1b[2K");
+            let _ = io::stderr().flush();
+        }
+
+        if let Err(e) = upload_res {
+            let cancel_uri = format!("/v2/hub/bundles/{bundle_id}");
+            let _ = self
+                .send_request(
+                    Method::DELETE,
+                    &cancel_uri,
+                    empty_body(),
+                    None,
+                    Some(&upload_token),
+                )
+                .await;
+            return Err(e);
+        }
+
+        let commit_uri = format!("/v2/hub/bundles/{bundle_id}/commit");
+        let (status, body) = self
+            .send_request(
+                Method::POST,
+                &commit_uri,
+                json_body(&CommitRequest {
+                    items: committed_items,
+                })?,
+                Some("application/json"),
+                Some(&upload_token),
+            )
+            .await?;
+        Self::parse_json_or_err(status, &body)
+    }
+
+    pub async fn get_hub_pending(&mut self) -> Result<HubPendingResponse> {
+        let (status, body) = self
+            .send_request(Method::GET, "/v2/hub/pending", empty_body(), None, None)
+            .await?;
+        Self::parse_json_or_err(status, &body)
+    }
+
+    pub async fn download_hub_item_to_file(
+        &mut self,
+        bundle_id: &str,
+        index: usize,
+        expected_sha256: &str,
+        dest_path: &Path,
+    ) -> Result<u64> {
+        let uri = format!("/v2/hub/bundles/{bundle_id}/items/{index}");
+        let mut builder = Request::builder()
+            .method(Method::GET)
+            .uri(&uri)
+            .header("host", self.addr.to_string())
+            .header("x-ferry-device-id", &self.device_id);
+        if let Some(fk) = &self.fleet_key {
+            let ts = expiry::now()?;
+            let nonce = random_hex(16);
+            let auth = fk.client_auth(
+                &self.server_cert_fp,
+                "GET",
+                &uri,
+                &self.device_id,
+                ts,
+                &nonce,
+            );
+            builder = builder
+                .header("x-ferry-timestamp", ts.to_string())
+                .header("x-ferry-nonce", nonce)
+                .header("x-ferry-auth", auth);
+        }
+        let req = builder.body(empty_body())?;
+        self.sender
+            .ready()
+            .await
+            .context("Connection closed before hub download")?;
+        let resp = self
+            .sender
+            .send_request(req)
+            .await
+            .context("Hub item download request failed")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let mut err_buf = Vec::new();
+            let mut b = resp.into_body();
+            while let Some(frame) = b.frame().await {
+                if let Ok(f) = frame
+                    && let Ok(d) = f.into_data()
+                    && err_buf.len() < 4096
+                {
+                    err_buf.extend_from_slice(&d);
+                }
+            }
+            let msg = serde_json::from_slice::<ErrorResponse>(&err_buf)
+                .map(|e| e.error)
+                .unwrap_or_else(|_| format!("HTTP {status}"));
+            bail!("{msg}");
+        }
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(dest_path)
+            .await?;
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+        let mut resp_body = resp.into_body();
+        while let Some(frame) = resp_body.frame().await {
+            let frame = frame.context("Hub download stream interrupted")?;
+            if let Ok(chunk) = frame.into_data() {
+                hasher.update(&chunk);
+                tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await?;
+                total = total.saturating_add(chunk.len() as u64);
+            }
+        }
+        tokio::io::AsyncWriteExt::flush(&mut file).await?;
+        let actual_sha = hex::encode(hasher.finalize());
+        if !ct_eq_hex(&actual_sha, expected_sha256) {
+            let _ = tokio::fs::remove_file(dest_path).await;
+            bail!("SHA-256 mismatch downloading hub item {index}");
+        }
+        Ok(total)
+    }
+
+    pub async fn ack_hub_bundle(&mut self, bundle_id: &str) -> Result<()> {
+        let uri = format!("/v2/hub/bundles/{bundle_id}/ack");
+        let (status, body) = self
+            .send_request(Method::POST, &uri, empty_body(), None, None)
+            .await?;
+        let _: serde_json::Value = Self::parse_json_or_err(status, &body)?;
+        Ok(())
     }
 
     pub async fn sync_fleet_peers(

@@ -174,6 +174,7 @@ public struct InfoResponse: Codable {
     public let fleetName: String?
     public let fleetVisible: Bool?
     public let canApproveJoins: Bool?
+    public let canBuffer: Bool?
     public let ips: [String]?
     public let folders: [String]
     public let temporary: Bool
@@ -191,6 +192,7 @@ public struct InfoResponse: Codable {
         case fleetName = "fleet_name"
         case fleetVisible = "fleet_visible"
         case canApproveJoins = "can_approve_joins"
+        case canBuffer = "can_buffer"
         case ips
         case folders
         case temporary
@@ -259,6 +261,137 @@ public struct FleetPeersSyncRequest: Codable {
 
     public init(peers: [FleetPeerInfo]) {
         self.peers = peers
+    }
+}
+
+public struct HubOfferRequest: Codable {
+    public let targetDeviceID: String
+    public let targetName: String
+    public let senderName: String
+    public let destination: FerryDestination
+    public let kind: OfferKind
+    public let rootName: String?
+    public let emptyDirs: [String]
+    public let items: [OfferItem]
+    public let text: String?
+    public let save: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case targetDeviceID = "target_device_id"
+        case targetName = "target_name"
+        case senderName = "sender_name"
+        case destination
+        case kind
+        case rootName = "root_name"
+        case emptyDirs = "empty_dirs"
+        case items
+        case text
+        case save
+    }
+
+    public init(
+        targetDeviceID: String,
+        targetName: String,
+        senderName: String,
+        destination: FerryDestination,
+        kind: OfferKind,
+        rootName: String? = nil,
+        emptyDirs: [String] = [],
+        items: [OfferItem] = [],
+        text: String? = nil,
+        save: Bool = false
+    ) {
+        self.targetDeviceID = targetDeviceID
+        self.targetName = targetName
+        self.senderName = senderName
+        self.destination = destination
+        self.kind = kind
+        self.rootName = rootName
+        self.emptyDirs = emptyDirs
+        self.items = items
+        self.text = text
+        self.save = save
+    }
+}
+
+public struct HubOfferResponse: Codable {
+    public let status: String
+    public let bundleID: String
+    public let uploadToken: String?
+    public let expiresAt: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case bundleID = "bundle_id"
+        case uploadToken = "upload_token"
+        case expiresAt = "expires_at"
+    }
+}
+
+public struct HubCommitResponse: Codable {
+    public let status: String
+    public let bundleID: String
+    public let expiresAt: UInt64
+    public let saved: [SavedItem]
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case bundleID = "bundle_id"
+        case expiresAt = "expires_at"
+        case saved
+    }
+}
+
+public struct HubBundleItem: Codable {
+    public let index: Int
+    public let path: String
+    public let size: UInt64
+    public let sha256: String
+}
+
+public struct HubBundleSummary: Codable {
+    public let bundleID: String
+    public let targetDeviceID: String
+    public let targetName: String?
+    public let senderDeviceID: String
+    public let senderName: String
+    public let destination: FerryDestination
+    public let kind: OfferKind
+    public let rootName: String?
+    public let emptyDirs: [String]?
+    public let items: [HubBundleItem]
+    public let text: String?
+    public let save: Bool?
+    public let totalBytes: UInt64
+    public let createdAt: UInt64
+    public let expiresAt: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case bundleID = "bundle_id"
+        case targetDeviceID = "target_device_id"
+        case targetName = "target_name"
+        case senderDeviceID = "sender_device_id"
+        case senderName = "sender_name"
+        case destination
+        case kind
+        case rootName = "root_name"
+        case emptyDirs = "empty_dirs"
+        case items
+        case text
+        case save
+        case totalBytes = "total_bytes"
+        case createdAt = "created_at"
+        case expiresAt = "expires_at"
+    }
+}
+
+public struct HubPendingResponse: Codable {
+    public let hubName: String
+    public let bundles: [HubBundleSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case hubName = "hub_name"
+        case bundles
     }
 }
 
@@ -643,6 +776,7 @@ public struct FerryPeer: Identifiable, Equatable {
     public let fleetName: String?
     public let fleetVisible: Bool
     public let canApproveJoins: Bool
+    public let canBuffer: Bool
     public let ips: [String]
     public let policy: FerryPolicy
     public let inviting: Bool
@@ -662,6 +796,7 @@ public struct FerryPeer: Identifiable, Equatable {
         fleetName: String? = nil,
         fleetVisible: Bool = false,
         canApproveJoins: Bool = false,
+        canBuffer: Bool = false,
         ips: [String] = [],
         policy: FerryPolicy,
         inviting: Bool,
@@ -680,6 +815,7 @@ public struct FerryPeer: Identifiable, Equatable {
         self.fleetName = fleetName
         self.fleetVisible = fleetVisible
         self.canApproveJoins = canApproveJoins
+        self.canBuffer = canBuffer
         self.ips = ips
         self.policy = policy
         self.inviting = inviting

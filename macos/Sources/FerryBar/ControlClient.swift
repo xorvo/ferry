@@ -133,6 +133,30 @@ struct PendingJoinSummary: Codable, Identifiable, Equatable {
     }
 }
 
+struct HubQueueItemSummary: Codable, Identifiable, Equatable {
+    let bundleID: String
+    let senderName: String
+    let targetDeviceID: String
+    let targetName: String
+    let summary: String
+    let totalBytes: UInt64
+    let createdAt: UInt64
+    let expiresAt: UInt64
+
+    var id: String { bundleID }
+
+    enum CodingKeys: String, CodingKey {
+        case bundleID = "bundle_id"
+        case senderName = "sender_name"
+        case targetDeviceID = "target_device_id"
+        case targetName = "target_name"
+        case summary
+        case totalBytes = "total_bytes"
+        case createdAt = "created_at"
+        case expiresAt = "expires_at"
+    }
+}
+
 struct DaemonStateSnapshot: Codable, Equatable {
     let deviceID: String
     let name: String
@@ -142,6 +166,10 @@ struct DaemonStateSnapshot: Codable, Equatable {
     let fleetName: String?
     let fleetVisible: Bool
     let canApproveJoins: Bool
+    let fleetHub: Bool
+    let hubQueuedCount: Int
+    let hubQueuedBytes: UInt64
+    let hubQueuedBundles: [HubQueueItemSummary]
     let fleetToken: String?
     let activeInvitePin: String?
     let inviteExpiresAt: UInt64?
@@ -162,6 +190,10 @@ struct DaemonStateSnapshot: Codable, Equatable {
         case fleetName = "fleet_name"
         case fleetVisible = "fleet_visible"
         case canApproveJoins = "can_approve_joins"
+        case fleetHub = "fleet_hub"
+        case hubQueuedCount = "hub_queued_count"
+        case hubQueuedBytes = "hub_queued_bytes"
+        case hubQueuedBundles = "hub_queued_bundles"
         case fleetToken = "fleet_token"
         case activeInvitePin = "active_invite_pin"
         case inviteExpiresAt = "invite_expires_at"
@@ -184,6 +216,10 @@ struct DaemonStateSnapshot: Codable, Equatable {
         fleetName = try c.decodeIfPresent(String.self, forKey: .fleetName)
         fleetVisible = try c.decodeIfPresent(Bool.self, forKey: .fleetVisible) ?? true
         canApproveJoins = try c.decodeIfPresent(Bool.self, forKey: .canApproveJoins) ?? true
+        fleetHub = try c.decodeIfPresent(Bool.self, forKey: .fleetHub) ?? true
+        hubQueuedCount = try c.decodeIfPresent(Int.self, forKey: .hubQueuedCount) ?? 0
+        hubQueuedBytes = try c.decodeIfPresent(UInt64.self, forKey: .hubQueuedBytes) ?? 0
+        hubQueuedBundles = try c.decodeIfPresent([HubQueueItemSummary].self, forKey: .hubQueuedBundles) ?? []
         fleetToken = try c.decodeIfPresent(String.self, forKey: .fleetToken)
         activeInvitePin = try c.decodeIfPresent(String.self, forKey: .activeInvitePin)
         inviteExpiresAt = try c.decodeIfPresent(UInt64.self, forKey: .inviteExpiresAt)
@@ -269,6 +305,7 @@ final class ControlClient: Sendable {
         fleetName: String? = nil,
         fleetVisible: Bool? = nil,
         canApproveJoins: Bool? = nil,
+        fleetHub: Bool? = nil,
         createIfMissing: Bool = false
     ) throws {
         var body: [String: Any] = [
@@ -278,6 +315,7 @@ final class ControlClient: Sendable {
         if let fleetName { body["fleet_name"] = fleetName }
         if let fleetVisible { body["fleet_visible"] = fleetVisible }
         if let canApproveJoins { body["can_approve_joins"] = canApproveJoins }
+        if let fleetHub { body["fleet_hub"] = fleetHub }
         let data = try sendJSON(body)
         try checkError(data)
     }

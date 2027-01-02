@@ -549,6 +549,118 @@ fn fleet_visibility_approver_and_request_to_join() {
     });
 }
 
+#[test]
+fn fleet_hub_buffers_offline_transfers_and_delivers_on_pull() {
+    let hub = Node::new("mac-hub");
+    let sender = Node::new("zfold-sim");
+    let receiver = Node::new("iphone-sim");
+
+    let init_out = hub.ok(&["init"]);
+    let token = extract_token(&String::from_utf8_lossy(&init_out.stdout));
+    sender.ok(&["join", &token]);
+    receiver.ok(&["join", &token]);
+
+    let port = free_port();
+    let (_d, hub_addr_str) = hub.start_daemon(port);
+    let hub_addr: std::net::SocketAddr = hub_addr_str.parse().unwrap();
+
+    // Read identities & fleet key
+    let sender_cfg: Value =
+        serde_json::from_str(&fs::read_to_string(sender.home.join(".config/ferry/config.json")).unwrap())
+            .unwrap();
+    let fk_hex = sender_cfg["fleet_key"].as_str().unwrap().to_owned();
+    let fk = ferry::crypto::FleetKey::from_hex(&fk_hex).unwrap();
+
+    let receiver_id_json: Value = serde_json::from_str(
+        &fs::read_to_string(receiver.home.join(".config/ferry/identity.json")).unwrap(),
+    )
+    .unwrap();
+    let receiver_device_id = receiver_id_json["device_id"].as_str().unwrap().to_owned();
+
+    let sender_id_json: Value = serde_json::from_str(
+        &fs::read_to_string(sender.home.join(".config/ferry/identity.json")).unwrap(),
+    )
+    .unwrap();
+    let sender_device_id = sender_id_json["device_id"].as_str().unwrap().to_owned();
+
+    // Prepare a file on sender and buffer both a file and a text note on Hub for offline receiver
+    let sample_file = sender.home.join("vacation.txt");
+    fs::write(&sample_file, "hello from zfold via hub buffer!").unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let mut conn = ferry::client::ClientConn::connect(
+            hub_addr,
+            sender_device_id,
+            Some(fk.clone()),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let (info, verified) = conn.get_info().await.unwrap();
+        assert!(verified);
+        assert!(info.can_buffer, "Desktop daemon must advertise can_buffer=true by default");
+
+        // 1. Buffer file via Hub
+        let payload = ferry::client::prepare_paths(std::slice::from_ref(&sample_file)).unwrap();
+        let commit = conn
+            .send_payload_via_hub(
+                &receiver_device_id,
+                "iphone-sim",
+                "zfold-sim",
+                payload,
+                ferry::model::Destination::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(commit.status, "queued");
+        assert_eq!(commit.saved.len(), 1);
+
+        // 2. Buffer text (with save=true) via Hub
+        let txt_resp = conn
+            .send_text_via_hub(
+                &receiver_device_id,
+                "iphone-sim",
+                "zfold-sim",
+                "hub buffered note".into(),
+                ferry::model::Destination::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(txt_resp, ferry::protocol::HubOfferResponse::Queued { .. }));
+
+        // 3. Hub CLI status shows 2 queued items
+        let hub_status = hub.ok(&["fleet", "hub", "status"]);
+        assert!(
+            String::from_utf8_lossy(&hub_status.stdout).contains("2 queued"),
+            "stdout={}",
+            String::from_utf8_lossy(&hub_status.stdout)
+        );
+
+        // 4. Receiver comes online and pulls from Hub via `ferry fleet pull --from <hub>`
+        let pull_out = receiver.ok(&["fleet", "pull", "--from", &hub_addr_str]);
+        assert!(
+            String::from_utf8_lossy(&pull_out.stdout).contains("Delivered 2 buffered transfer"),
+            "stdout={}",
+            String::from_utf8_lossy(&pull_out.stdout)
+        );
+
+        // 5. Verify file arrived intact in receiver's Inbox AND Hub spool is now empty (0 queued)
+        assert_eq!(
+            fs::read_to_string(receiver.home.join("Ferry/Inbox/vacation.txt")).unwrap(),
+            "hello from zfold via hub buffer!"
+        );
+        let hub_status_after = hub.ok(&["fleet", "hub", "status"]);
+        assert!(
+            String::from_utf8_lossy(&hub_status_after.stdout).contains("0 queued"),
+            "Hub must delete bundles immediately after verified ACK: stdout={}",
+            String::from_utf8_lossy(&hub_status_after.stdout)
+        );
+    });
+}
+
 fn wait_for_pending_id(receiver: &Node) -> String {
     for _ in 0..100 {
         let out = receiver.ok(&["pending"]);

@@ -61,6 +61,7 @@ struct SendTabView: View {
     @State private var activeSendTask: Task<Void, Never>?
     @State private var waitingForApprovalOn: String?
     @State private var progress: TransferProgress?
+    @State private var activeHubName: String?
 
     private var myDevices: [FerryPeer] {
         discovery.peers.filter(\.fleetVerified)
@@ -70,18 +71,31 @@ struct SendTabView: View {
         discovery.peers.filter { !$0.fleetVerified && $0.online }
     }
 
-    private var onlinePeers: [FerryPeer] {
-        discovery.peers.filter(\.online)
+    private var selectablePeers: [FerryPeer] {
+        discovery.peers.filter { peer in
+            peer.online || (peer.fleetVerified && discovery.bestHub(excluding: peer.deviceID) != nil)
+        }
     }
 
     private var selectedPeer: FerryPeer? {
-        if let id = selectedPeerID, let found = onlinePeers.first(where: { $0.deviceID == id }) {
+        if let id = selectedPeerID, let found = selectablePeers.first(where: { $0.deviceID == id }) {
             return found
         }
-        if let last = store.state.lastPeerID, let found = onlinePeers.first(where: { $0.deviceID == last }) {
+        if let last = store.state.lastPeerID, let found = selectablePeers.first(where: { $0.deviceID == last }) {
             return found
         }
-        return onlinePeers.first(where: \.canSend) ?? onlinePeers.first
+        return selectablePeers.first(where: { $0.online && $0.canSend })
+            ?? selectablePeers.first(where: \.online)
+            ?? selectablePeers.first
+    }
+
+    private func hubFor(_ peer: FerryPeer) -> FerryPeer? {
+        guard peer.fleetVerified else { return nil }
+        return discovery.bestHub(excluding: peer.deviceID)
+    }
+
+    private func canSelectPeer(_ peer: FerryPeer) -> Bool {
+        peer.online || hubFor(peer) != nil
     }
 
     var body: some View {
@@ -94,10 +108,18 @@ struct SendTabView: View {
                     }
 
                     if let prog = progress {
-                        FerryProgressCard(
-                            title: prog.totalItems > 1
+                        let baseTitle: String = {
+                            if let hubName = activeHubName {
+                                return prog.totalItems > 1
+                                    ? "Buffering on \(hubName) (\(prog.itemIndex + 1)/\(prog.totalItems))"
+                                    : "Buffering on \(hubName)"
+                            }
+                            return prog.totalItems > 1
                                 ? "Sending \(prog.itemIndex + 1) of \(prog.totalItems)"
-                                : "Sending",
+                                : "Sending"
+                        }()
+                        FerryProgressCard(
+                            title: baseTitle,
                             subtitle: prog.currentFile,
                             fraction: prog.fraction,
                             detailLeft: "\(FerryValidation.humanBytes(UInt64(max(0, prog.bytesSent)))) / \(FerryValidation.humanBytes(UInt64(max(0, prog.totalBytes))))",
@@ -392,9 +414,11 @@ struct SendTabView: View {
     }
 
     private func deviceCard(_ peer: FerryPeer) -> some View {
-        let isSelected = peer.online && selectedPeer?.id == peer.id
+        let fallbackHub = !peer.online ? hubFor(peer) : nil
+        let isSelectable = peer.online || fallbackHub != nil
+        let isSelected = isSelectable && selectedPeer?.id == peer.id
         return Button {
-            guard peer.online else { return }
+            guard isSelectable else { return }
             FerryHaptics.selection()
             selectedPeerID = peer.deviceID
             store.setLastPeerID(peer.deviceID)
@@ -408,8 +432,16 @@ struct SendTabView: View {
                     HStack(spacing: 6) {
                         Text(peer.name)
                             .font(.body.weight(.semibold))
-                            .foregroundStyle(peer.online ? FerryTheme.ink : FerryTheme.sub)
+                            .foregroundStyle(isSelectable ? FerryTheme.ink : FerryTheme.sub)
                             .lineLimit(1)
+                        if peer.online && peer.fleetVerified && peer.canBuffer {
+                            Text("HUB")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(FerryTheme.cyan.opacity(0.16), in: Capsule())
+                                .foregroundStyle(FerryTheme.cyan)
+                        }
                         if peer.inviting {
                             Button {
                                 FerryHaptics.tap()
@@ -426,30 +458,40 @@ struct SendTabView: View {
                     }
 
                     HStack(spacing: 6) {
-                        Text(peer.online ? peer.accessState.label : "Offline")
-                            .foregroundStyle(statusTextColor(peer))
-                        Text("·")
-                            .foregroundStyle(FerryTheme.sub.opacity(0.5))
-                        Text(peer.via.label)
-                            .foregroundStyle(peer.via == .tailscale ? FerryTheme.cyan : FerryTheme.sub)
-                        Text("· \(peer.host)")
-                            .foregroundStyle(FerryTheme.sub.opacity(0.8))
-                            .lineLimit(1)
+                        if let hub = fallbackHub {
+                            Text("Offline")
+                                .foregroundStyle(FerryTheme.sub)
+                            Text("·")
+                                .foregroundStyle(FerryTheme.sub.opacity(0.5))
+                            Text("Via hub \(hub.name)")
+                                .foregroundStyle(FerryTheme.cyan)
+                                .lineLimit(1)
+                        } else {
+                            Text(peer.online ? peer.accessState.label : "Offline")
+                                .foregroundStyle(statusTextColor(peer))
+                            Text("·")
+                                .foregroundStyle(FerryTheme.sub.opacity(0.5))
+                            Text(peer.via.label)
+                                .foregroundStyle(peer.via == .tailscale ? FerryTheme.cyan : FerryTheme.sub)
+                            Text("· \(peer.host)")
+                                .foregroundStyle(FerryTheme.sub.opacity(0.8))
+                                .lineLimit(1)
+                        }
                     }
                     .font(.caption)
                 }
 
                 Spacer(minLength: 4)
 
-                if peer.online {
-                    if peer.accessState == .locked {
+                if isSelectable {
+                    if peer.online && peer.accessState == .locked {
                         Image(systemName: "lock.fill")
                             .font(.subheadline)
                             .foregroundStyle(isSelected ? FerryTheme.amber : FerryTheme.sub)
                     } else if isSelected {
-                        Image(systemName: "checkmark.circle.fill")
+                        Image(systemName: fallbackHub != nil ? "tray.and.arrow.up.fill" : "checkmark.circle.fill")
                             .font(.title3)
-                            .foregroundStyle(FerryTheme.lime)
+                            .foregroundStyle(fallbackHub != nil ? FerryTheme.cyan : FerryTheme.lime)
                     }
                 }
             }
@@ -463,15 +505,17 @@ struct SendTabView: View {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .stroke(
                         isSelected
-                            ? (peer.accessState == .locked ? FerryTheme.amber.opacity(0.55) : FerryTheme.lime.opacity(0.55))
+                            ? (fallbackHub != nil
+                                ? FerryTheme.cyan.opacity(0.55)
+                                : (peer.accessState == .locked ? FerryTheme.amber.opacity(0.55) : FerryTheme.lime.opacity(0.55)))
                             : FerryTheme.hairline,
                         lineWidth: isSelected ? 1.25 : 1
                     )
             )
         }
         .buttonStyle(FerryPressButtonStyle())
-        .disabled(!peer.online)
-        .opacity(peer.online ? 1.0 : 0.62)
+        .disabled(!isSelectable)
+        .opacity(isSelectable ? 1.0 : 0.62)
     }
 
     private func statusTextColor(_ peer: FerryPeer) -> Color {
@@ -522,8 +566,27 @@ struct SendTabView: View {
     }
 
     private func sendActionGrid(for peer: FerryPeer) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            sectionLabel("Send to \(peer.name)")
+        let offlineHub = !peer.online ? hubFor(peer) : nil
+        return VStack(alignment: .leading, spacing: 10) {
+            sectionLabel(
+                offlineHub != nil ? "Buffer for \(peer.name)" : "Send to \(peer.name)",
+                trailing: offlineHub.map { "Via hub \($0.name)" }
+            )
+
+            if let hub = offlineHub {
+                HStack(spacing: 8) {
+                    Image(systemName: "tray.and.arrow.up.fill")
+                        .font(.caption)
+                        .foregroundStyle(FerryTheme.cyan)
+                    Text("\(peer.name) is offline. Transfers buffer on \(hub.name) and deliver automatically once \(peer.name) reconnects.")
+                        .font(.caption)
+                        .foregroundStyle(FerryTheme.sub)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(FerryTheme.cyan.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
 
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                 PhotosPicker(
@@ -733,7 +796,38 @@ struct SendTabView: View {
         activeClient = nil
         waitingForApprovalOn = nil
         progress = nil
+        activeHubName = nil
         isSending = false
+    }
+
+    private func shouldFailoverToHub(_ error: Error) -> Bool {
+        if let ferryErr = error as? FerryClientError {
+            switch ferryErr {
+            case .cancelled, .declined, .pairingRequired, .hashMismatch, .approvalTimedOut:
+                return false
+            default:
+                return true
+            }
+        }
+        if error is CancellationError { return false }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled { return false }
+        return true
+    }
+
+    private func withSendBackgroundTask<T>(_ work: () async throws -> T) async rethrows -> T {
+        var taskID: UIBackgroundTaskIdentifier = .invalid
+        taskID = UIApplication.shared.beginBackgroundTask(withName: "FerrySend") {
+            if taskID != .invalid {
+                UIApplication.shared.endBackgroundTask(taskID)
+                taskID = .invalid
+            }
+        }
+        defer {
+            if taskID != .invalid {
+                UIApplication.shared.endBackgroundTask(taskID)
+            }
+        }
+        return try await work()
     }
 
     private func showSuccess(_ msg: String) {
@@ -795,45 +889,121 @@ struct SendTabView: View {
             return
         }
         defer { try? FileManager.default.removeItem(at: dst) }
+        let item = FerryUploadFile(url: dst, filename: filename, size: UInt64(data.count))
+        await executeFileSend(uploads: [item], to: peer)
+    }
+
+    private func executeFileSend(uploads: [FerryUploadFile], to peer: FerryPeer) async {
+        guard !uploads.isEmpty else { return }
+        let totalBytes = uploads.reduce(Int64(0)) { $0 + Int64($1.size) }
+        let fallbackHub = hubFor(peer)
 
         isSending = true
         toast = nil
-        progress = TransferProgress(currentFile: filename, bytesSent: 0, totalBytes: Int64(data.count), itemIndex: 0, totalItems: 1)
         waitingForApprovalOn = nil
-        let client = FerryClient(host: peer.host, port: peer.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 120)
-        activeClient = client
+        activeHubName = peer.online ? nil : fallbackHub?.name
+        progress = TransferProgress(
+            currentFile: uploads[0].filename,
+            bytesSent: 0,
+            totalBytes: max(1, totalBytes),
+            itemIndex: 0,
+            totalItems: uploads.count
+        )
         defer {
             activeClient = nil
             isSending = false
             progress = nil
             waitingForApprovalOn = nil
+            activeHubName = nil
         }
-        do {
-            let item = FerryUploadFile(url: dst, filename: filename, size: UInt64(data.count))
-            let res = try await client.sendFiles(
-                senderName: store.deviceName,
-                files: [item],
-                destination: destination,
-                onWaitingForApproval: {
-                    Task { @MainActor in self.waitingForApprovalOn = peer.name }
-                },
-                onProgress: { prog in
-                    Task { @MainActor in
-                        self.waitingForApprovalOn = nil
-                        self.progress = prog
+
+        await withSendBackgroundTask {
+            // 1. Offline Fleet peer → buffer straight to online Fleet Hub
+            if !peer.online {
+                guard let hub = fallbackHub else {
+                    showError("\(peer.name) is offline and no Fleet Hub is online")
+                    return
+                }
+                await sendFilesToHub(uploads, for: peer, via: hub, switchedMidTransfer: false)
+                return
+            }
+
+            // 2. Online peer → try direct first, seamlessly fail over to Hub if connection drops
+            let client = FerryClient(host: peer.host, port: peer.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 120)
+            activeClient = client
+            do {
+                let res = try await client.sendFiles(
+                    senderName: store.deviceName,
+                    files: uploads,
+                    destination: destination,
+                    onWaitingForApproval: {
+                        Task { @MainActor in self.waitingForApprovalOn = peer.name }
+                    },
+                    onProgress: { prog in
+                        Task { @MainActor in
+                            self.waitingForApprovalOn = nil
+                            self.progress = prog
+                        }
                     }
+                )
+                let trusted = adoptTrustedFleetIfPresent(res.receivedFleetToken)
+                let base = res.saved.count == 1
+                    ? "Sent \(res.saved[0].savedAs) → \(peer.name)"
+                    : "Sent \(res.saved.count) files → \(peer.name)"
+                showSuccess(trusted ? "\(base) · Joined Fleet!" : base)
+            } catch {
+                if shouldFailoverToHub(error), let hub = fallbackHub {
+                    activeHubName = hub.name
+                    waitingForApprovalOn = nil
+                    progress = TransferProgress(
+                        currentFile: "Switching to hub \(hub.name)…",
+                        bytesSent: 0,
+                        totalBytes: max(1, totalBytes),
+                        itemIndex: 0,
+                        totalItems: uploads.count
+                    )
+                    await sendFilesToHub(uploads, for: peer, via: hub, switchedMidTransfer: true)
+                    return
+                }
+                if let err = error as? FerryClientError {
+                    switch err {
+                    case .cancelled:
+                        toast = FerryToast(kind: .info, message: "Transfer cancelled")
+                    case .pairingRequired:
+                        showError(err.localizedDescription, pairAction: true)
+                    default:
+                        showError(err.localizedDescription)
+                    }
+                } else {
+                    showError(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func sendFilesToHub(_ uploads: [FerryUploadFile], for target: FerryPeer, via hub: FerryPeer, switchedMidTransfer: Bool) async {
+        let hubClient = FerryClient(host: hub.host, port: hub.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 120)
+        activeClient = hubClient
+        do {
+            let res = try await hubClient.sendFilesViaHub(
+                targetDeviceID: target.deviceID,
+                targetName: target.name,
+                senderName: store.deviceName,
+                files: uploads,
+                destination: destination,
+                onProgress: { prog in
+                    Task { @MainActor in self.progress = prog }
                 }
             )
-            let trusted = adoptTrustedFleetIfPresent(res.receivedFleetToken)
-            let base = "Sent \(res.saved.first?.savedAs ?? filename) → \(peer.name)"
-            showSuccess(trusted ? "\(base) · Joined Fleet!" : base)
+            let label = res.saved.count == 1 ? res.saved[0].savedAs : "\(res.saved.count) files"
+            let msg = switchedMidTransfer
+                ? "\(target.name) went offline — buffered \(label) on \(hub.name)"
+                : "Queued \(label) on \(hub.name) for \(target.name)"
+            showSuccess(msg)
         } catch let err as FerryClientError {
-            switch err {
-            case .cancelled:
+            if case .cancelled = err {
                 toast = FerryToast(kind: .info, message: "Transfer cancelled")
-            case .pairingRequired:
-                showError(err.localizedDescription, pairAction: true)
-            default:
+            } else {
                 showError(err.localizedDescription)
             }
         } catch {
@@ -842,43 +1012,94 @@ struct SendTabView: View {
     }
 
     private func sendTextPayload(_ text: String, save: Bool, to peer: FerryPeer) async {
+        let fallbackHub = hubFor(peer)
         isSending = true
         toast = nil
         waitingForApprovalOn = nil
-        let client = FerryClient(host: peer.host, port: peer.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 15)
-        activeClient = client
+        activeHubName = peer.online ? nil : fallbackHub?.name
         defer {
             activeClient = nil
             isSending = false
             waitingForApprovalOn = nil
+            activeHubName = nil
         }
-        do {
-            let res = try await client.sendText(senderName: store.deviceName, text: text, destination: destination, save: save) {
-                Task { @MainActor in self.waitingForApprovalOn = peer.name }
+
+        await withSendBackgroundTask {
+            if !peer.online {
+                guard let hub = fallbackHub else {
+                    showError("\(peer.name) is offline and no Fleet Hub is online")
+                    return
+                }
+                let hubClient = FerryClient(host: hub.host, port: hub.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 15)
+                activeClient = hubClient
+                do {
+                    _ = try await hubClient.sendTextViaHub(
+                        targetDeviceID: peer.deviceID,
+                        targetName: peer.name,
+                        senderName: store.deviceName,
+                        text: text,
+                        destination: destination,
+                        save: save
+                    )
+                    showSuccess("Queued text on \(hub.name) for \(peer.name)")
+                } catch {
+                    showError(error.localizedDescription)
+                }
+                return
             }
-            let trusted = adoptTrustedFleetIfPresent(res.receivedFleetToken)
-            let base: String
-            if res.clipboard && res.savedAs != nil {
-                base = "Copied & saved on \(peer.name)"
-            } else if res.clipboard {
-                base = "Copied to \(peer.name) clipboard"
-            } else if let s = res.savedAs {
-                base = "Saved to \(peer.name) as \(s)"
-            } else {
-                base = "Sent text to \(peer.name)"
+
+            let client = FerryClient(host: peer.host, port: peer.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 15)
+            activeClient = client
+            do {
+                let res = try await client.sendText(senderName: store.deviceName, text: text, destination: destination, save: save) {
+                    Task { @MainActor in self.waitingForApprovalOn = peer.name }
+                }
+                let trusted = adoptTrustedFleetIfPresent(res.receivedFleetToken)
+                let base: String
+                if res.clipboard && res.savedAs != nil {
+                    base = "Copied & saved on \(peer.name)"
+                } else if res.clipboard {
+                    base = "Copied to \(peer.name) clipboard"
+                } else if let s = res.savedAs {
+                    base = "Saved to \(peer.name) as \(s)"
+                } else {
+                    base = "Sent text to \(peer.name)"
+                }
+                showSuccess(trusted ? "\(base) · Joined Fleet!" : base)
+            } catch {
+                if shouldFailoverToHub(error), let hub = fallbackHub {
+                    activeHubName = hub.name
+                    let hubClient = FerryClient(host: hub.host, port: hub.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 15)
+                    activeClient = hubClient
+                    do {
+                        _ = try await hubClient.sendTextViaHub(
+                            targetDeviceID: peer.deviceID,
+                            targetName: peer.name,
+                            senderName: store.deviceName,
+                            text: text,
+                            destination: destination,
+                            save: save
+                        )
+                        showSuccess("\(peer.name) went offline — queued text on \(hub.name)")
+                        return
+                    } catch {
+                        showError(error.localizedDescription)
+                        return
+                    }
+                }
+                if let err = error as? FerryClientError {
+                    switch err {
+                    case .cancelled:
+                        toast = FerryToast(kind: .info, message: "Transfer cancelled")
+                    case .pairingRequired:
+                        showError(err.localizedDescription, pairAction: true)
+                    default:
+                        showError(err.localizedDescription)
+                    }
+                } else {
+                    showError(error.localizedDescription)
+                }
             }
-            showSuccess(trusted ? "\(base) · Joined Fleet!" : base)
-        } catch let err as FerryClientError {
-            switch err {
-            case .cancelled:
-                toast = FerryToast(kind: .info, message: "Transfer cancelled")
-            case .pairingRequired:
-                showError(err.localizedDescription, pairAction: true)
-            default:
-                showError(err.localizedDescription)
-            }
-        } catch {
-            showError(error.localizedDescription)
         }
     }
 
@@ -892,15 +1113,6 @@ struct SendTabView: View {
             itemIndex: 0,
             totalItems: urls.count
         )
-        waitingForApprovalOn = nil
-        let client = FerryClient(host: peer.host, port: peer.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 120)
-        activeClient = client
-        defer {
-            activeClient = nil
-            isSending = false
-            progress = nil
-            waitingForApprovalOn = nil
-        }
 
         var scopedURLs: [URL] = []
         var tempCopies: [URL] = []
@@ -910,8 +1122,6 @@ struct SendTabView: View {
         }
 
         do {
-            // Stream directly from security-scoped URLs whenever readable (zero disk copy!),
-            // falling back to a background copy only if needed (e.g., iCloud placeholder).
             var uploads: [FerryUploadFile] = []
             for url in urls {
                 if Task.isCancelled { throw FerryClientError.cancelled }
@@ -937,36 +1147,10 @@ struct SendTabView: View {
                 let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
                 uploads.append(FerryUploadFile(url: uploadURL, filename: name, size: size))
             }
-
-            let res = try await client.sendFiles(
-                senderName: store.deviceName,
-                files: uploads,
-                destination: destination,
-                onWaitingForApproval: {
-                    Task { @MainActor in self.waitingForApprovalOn = peer.name }
-                },
-                onProgress: { prog in
-                    Task { @MainActor in
-                        self.waitingForApprovalOn = nil
-                        self.progress = prog
-                    }
-                }
-            )
-            let trusted = adoptTrustedFleetIfPresent(res.receivedFleetToken)
-            let base = res.saved.count == 1
-                ? "Sent \(res.saved[0].savedAs) → \(peer.name)"
-                : "Sent \(res.saved.count) files → \(peer.name)"
-            showSuccess(trusted ? "\(base) · Joined Fleet!" : base)
-        } catch let err as FerryClientError {
-            switch err {
-            case .cancelled:
-                toast = FerryToast(kind: .info, message: "Transfer cancelled")
-            case .pairingRequired:
-                showError(err.localizedDescription, pairAction: true)
-            default:
-                showError(err.localizedDescription)
-            }
+            await executeFileSend(uploads: uploads, to: peer)
         } catch {
+            isSending = false
+            progress = nil
             showError(error.localizedDescription)
         }
     }
@@ -981,15 +1165,6 @@ struct SendTabView: View {
             itemIndex: 0,
             totalItems: items.count
         )
-        waitingForApprovalOn = nil
-        let client = FerryClient(host: peer.host, port: peer.port, deviceID: store.deviceID, fleetKey: store.fleetKey, timeout: 120)
-        activeClient = client
-        defer {
-            activeClient = nil
-            isSending = false
-            progress = nil
-            waitingForApprovalOn = nil
-        }
 
         var tempCopies: [URL] = []
         defer {
@@ -1006,37 +1181,15 @@ struct SendTabView: View {
                 let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
                 uploads.append(FerryUploadFile(url: media.fileURL, filename: media.filename, size: size))
             }
-            guard !uploads.isEmpty else { return }
-
-            let res = try await client.sendFiles(
-                senderName: store.deviceName,
-                files: uploads,
-                destination: destination,
-                onWaitingForApproval: {
-                    Task { @MainActor in self.waitingForApprovalOn = peer.name }
-                },
-                onProgress: { prog in
-                    Task { @MainActor in
-                        self.waitingForApprovalOn = nil
-                        self.progress = prog
-                    }
-                }
-            )
-            let trusted = adoptTrustedFleetIfPresent(res.receivedFleetToken)
-            let base = res.saved.count == 1
-                ? "Sent \(res.saved[0].savedAs) → \(peer.name)"
-                : "Sent \(res.saved.count) items → \(peer.name)"
-            showSuccess(trusted ? "\(base) · Joined Fleet!" : base)
-        } catch let err as FerryClientError {
-            switch err {
-            case .cancelled:
-                toast = FerryToast(kind: .info, message: "Transfer cancelled")
-            case .pairingRequired:
-                showError(err.localizedDescription, pairAction: true)
-            default:
-                showError(err.localizedDescription)
+            guard !uploads.isEmpty else {
+                isSending = false
+                progress = nil
+                return
             }
+            await executeFileSend(uploads: uploads, to: peer)
         } catch {
+            isSending = false
+            progress = nil
             showError(error.localizedDescription)
         }
     }

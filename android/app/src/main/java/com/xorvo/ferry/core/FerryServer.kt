@@ -22,6 +22,7 @@ import java.net.SocketException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 
@@ -156,8 +157,233 @@ class FerryServer(
     private val pendingJoins = ConcurrentHashMap<String, PendingJoinEntry>()
     private val inviteLock = Any()
     private var activeInvite: ActiveInvite? = null
+    private val hubPulling = AtomicBoolean(false)
 
     var onServiceStateChanged: (() -> Unit)? = null
+
+    /**
+     * Automatically pulls pending buffered bundles addressed to this phone from online Fleet Hubs.
+     */
+    suspend fun pullPendingFromHubs(hubs: List<FerryPeer>) {
+        val fk = store.fleetKey ?: return
+        val onlineHubs = hubs.filter { it.online && it.fleetVerified && it.canBuffer }
+        if (onlineHubs.isEmpty()) return
+        if (!hubPulling.compareAndSet(false, true)) return
+        try {
+            for (hub in onlineHubs) {
+                pullFromSingleHub(hub, fk)
+            }
+        } finally {
+            hubPulling.set(false)
+        }
+    }
+
+    private suspend fun pullFromSingleHub(hub: FerryPeer, fleetKey: FleetKey) {
+        val sf = if (hub.useWifiSocketFactory) FerryClient.socketFactoryForHost(context, hub.host) else null
+        val client = FerryClient(
+            host = hub.host,
+            port = hub.port,
+            deviceId = store.deviceId,
+            fleetKey = fleetKey,
+            timeoutSec = 120L,
+            socketFactory = sf
+        )
+        val pending = runCatching { client.getHubPending() }.getOrNull() ?: return
+        if (pending.bundles.isEmpty()) return
+
+        for (bundle in pending.bundles) {
+            val nowSec = System.currentTimeMillis() / 1000L
+            val isTemp = bundle.destination is FerryDestination.Temporary
+            val expiresAt = (bundle.destination as? FerryDestination.Temporary)?.let { nowSec + it.lifetime.seconds }
+            val senderLabel = "${bundle.senderName} (via ${pending.hubName})"
+
+            when (bundle.kind) {
+                OfferKind.TEXT -> {
+                    val text = bundle.text
+                    if (text != null) {
+                        val copied = writeClipboard(text)
+                        var contentUri: String? = null
+                        var localPath: String? = null
+                        if (bundle.save || !copied) {
+                            val tmpFile = File(context.cacheDir, ".ferry-hub-text-${FerryCrypto.randomHex(6)}.txt")
+                            tmpFile.writeText(text)
+                            val baseName = "ferry-text-$nowSec.txt"
+                            if (isTemp) {
+                                val dst = File(store.tempDirectory, baseName)
+                                tmpFile.renameTo(dst)
+                                localPath = dst.absolutePath
+                            } else {
+                                val (_, uriStr, pathStr) = store.publishToDownloads(tmpFile, baseName, "text/plain")
+                                contentUri = uriStr
+                                localPath = pathStr
+                            }
+                        }
+                        val preview = text.lineSequence().firstOrNull().orEmpty().take(80).ifEmpty { "Text snippet" }
+                        val rec = ReceivedRecord(
+                            id = FerryCrypto.randomHex(8),
+                            timestampEpochSec = nowSec,
+                            senderName = senderLabel,
+                            kind = "text",
+                            title = preview,
+                            contentUri = contentUri,
+                            localPath = localPath,
+                            mimeType = "text/plain",
+                            textContent = text,
+                            size = bundle.totalBytes,
+                            isTemporary = isTemp,
+                            expiresAtEpochSec = expiresAt
+                        )
+                        store.addReceived(rec)
+                        _lastArrival.value = rec
+                        onArrivalNotification?.invoke(rec)
+                    }
+                    runCatching { client.ackHubBundle(bundle.bundleId) }
+                }
+                OfferKind.FILES -> {
+                    val stageDir = File(context.cacheDir, "ferry-hub-stage").apply { mkdirs() }
+                    val staged = mutableListOf<Triple<String, File, Long>>()
+                    var ok = true
+                    var doneBytes = 0L
+                    for ((idx, item) in bundle.items.withIndex()) {
+                        _incomingTransfer.value = IncomingProgress(
+                            senderName = senderLabel,
+                            currentFile = item.path,
+                            bytesReceived = doneBytes,
+                            totalBytes = bundle.totalBytes.coerceAtLeast(1L),
+                            bytesPerSecond = 0.0,
+                            itemIndex = idx,
+                            totalItems = bundle.items.size
+                        )
+                        val tmp = File(stageDir, ".ferry-hub-${bundle.bundleId.take(8)}-$idx-${FerryCrypto.randomHex(4)}")
+                        val sz = runCatching {
+                            client.downloadHubItemToFile(bundle.bundleId, item.index, item.sha256, tmp)
+                        }.getOrNull()
+                        if (sz == null) {
+                            tmp.delete()
+                            ok = false
+                            break
+                        }
+                        doneBytes += sz
+                        staged.add(Triple(item.path, tmp, sz))
+                    }
+                    _incomingTransfer.value = null
+                    if (!ok) {
+                        staged.forEach { it.second.delete() }
+                        continue
+                    }
+                    for ((reqName, tmp, sz) in staged) {
+                        val mime = guessMimeType(reqName)
+                        val (savedName, uriStr, localPath) = if (isTemp) {
+                            val dir = store.tempDirectory
+                            var cand = FerryValidation.sanitizeFilename(reqName)
+                            var dest = File(dir, cand)
+                            for (attempt in 0 until 10_000) {
+                                val c = FerryValidation.dedupName(cand, attempt)
+                                val f = File(dir, c)
+                                if (!f.exists()) {
+                                    cand = c
+                                    dest = f
+                                    break
+                                }
+                            }
+                            if (!tmp.renameTo(dest)) {
+                                tmp.copyTo(dest, overwrite = true)
+                                tmp.delete()
+                            }
+                            Triple(cand, null, dest.absolutePath)
+                        } else {
+                            store.publishToDownloads(tmp, reqName, mime)
+                        }
+                        val rec = ReceivedRecord(
+                            id = FerryCrypto.randomHex(8),
+                            timestampEpochSec = nowSec,
+                            senderName = senderLabel,
+                            kind = "file",
+                            title = savedName,
+                            contentUri = uriStr,
+                            localPath = localPath,
+                            mimeType = mime,
+                            size = sz,
+                            isTemporary = isTemp,
+                            expiresAtEpochSec = expiresAt
+                        )
+                        store.addReceived(rec)
+                        _lastArrival.value = rec
+                        onArrivalNotification?.invoke(rec)
+                    }
+                    runCatching { client.ackHubBundle(bundle.bundleId) }
+                }
+                OfferKind.FOLDER -> {
+                    val baseDir = if (isTemp) store.tempDirectory else store.inboxFallbackDirectory
+                    val rootBase = FerryValidation.sanitizeFilename(bundle.rootName ?: "Folder")
+                    var finalRootName = rootBase
+                    var destRoot = File(baseDir, finalRootName)
+                    for (attempt in 0 until 10_000) {
+                        val cand = if (attempt == 0) rootBase else "$rootBase (${attempt + 1})"
+                        val f = File(baseDir, cand)
+                        if (!f.exists()) {
+                            finalRootName = cand
+                            destRoot = f
+                            break
+                        }
+                    }
+                    destRoot.mkdirs()
+                    for (empty in bundle.emptyDirs) {
+                        if (FerryValidation.isValidRelPath(empty)) {
+                            File(destRoot, empty).mkdirs()
+                        }
+                    }
+                    var ok = true
+                    var doneBytes = 0L
+                    for ((idx, item) in bundle.items.withIndex()) {
+                        if (!FerryValidation.isValidRelPath(item.path)) {
+                            ok = false
+                            break
+                        }
+                        _incomingTransfer.value = IncomingProgress(
+                            senderName = senderLabel,
+                            currentFile = item.path,
+                            bytesReceived = doneBytes,
+                            totalBytes = bundle.totalBytes.coerceAtLeast(1L),
+                            bytesPerSecond = 0.0,
+                            itemIndex = idx,
+                            totalItems = bundle.items.size
+                        )
+                        val target = File(destRoot, item.path)
+                        target.parentFile?.mkdirs()
+                        val sz = runCatching {
+                            client.downloadHubItemToFile(bundle.bundleId, item.index, item.sha256, target)
+                        }.getOrNull()
+                        if (sz == null) {
+                            ok = false
+                            break
+                        }
+                        doneBytes += sz
+                    }
+                    _incomingTransfer.value = null
+                    if (!ok) {
+                        destRoot.deleteRecursively()
+                        continue
+                    }
+                    val rec = ReceivedRecord(
+                        id = FerryCrypto.randomHex(8),
+                        timestampEpochSec = nowSec,
+                        senderName = senderLabel,
+                        kind = "folder",
+                        title = "$finalRootName/ (${bundle.items.size} files)",
+                        localPath = destRoot.absolutePath,
+                        size = bundle.totalBytes,
+                        isTemporary = isTemp,
+                        expiresAtEpochSec = expiresAt
+                    )
+                    store.addReceived(rec)
+                    _lastArrival.value = rec
+                    onArrivalNotification?.invoke(rec)
+                    runCatching { client.ackHubBundle(bundle.bundleId) }
+                }
+            }
+        }
+    }
 
     fun start() {
         if (_isRunning.value) return
@@ -650,6 +876,7 @@ class FerryServer(
             fleetName = if (visible) store.effectiveFleetName else null,
             fleetVisible = visible,
             canApproveJoins = visible && store.canApproveJoins,
+            canBuffer = false,
             ips = _localIps.value,
             folders = listOf("Inbox"),
             temporary = true,

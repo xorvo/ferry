@@ -16,7 +16,10 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
@@ -546,6 +549,265 @@ class FerryClient(
             if (e.code == FerryClientException.Kind.NETWORK) throw e
             // Fall back to GET /v2/fleet/peers for older peers that predate bidirectional sync
             getFleetPeers()
+        }
+    }
+
+    // MARK: - Fleet Hub Buffer Client (/v2/hub/...)
+
+    suspend fun sendTextViaHub(
+        targetDeviceId: String,
+        targetName: String,
+        senderName: String,
+        text: String,
+        destination: FerryDestination = FerryDestination.Inbox,
+        save: Boolean = false
+    ): HubOfferResponse = withContext(Dispatchers.IO) {
+        val fp = ensureCertFp()
+        val offer = HubOfferRequest(
+            targetDeviceId = targetDeviceId,
+            targetName = targetName,
+            senderName = senderName,
+            destination = destination,
+            kind = OfferKind.TEXT,
+            text = text,
+            save = save
+        )
+        val req = Request.Builder()
+            .url("${baseUrl()}/v2/hub/offers")
+            .post(FerryJson.encodeToString(offer).toRequestBody(JSON_MEDIA))
+            .apply { applyAuth(this, "POST", "/v2/hub/offers", fp) }
+            .build()
+        executeJson(req)
+    }
+
+    suspend fun sendFilesViaHub(
+        targetDeviceId: String,
+        targetName: String,
+        senderName: String,
+        files: List<FerryUploadItem>,
+        destination: FerryDestination = FerryDestination.Inbox,
+        onProgress: ((TransferProgress) -> Unit)? = null
+    ): HubCommitResponse = withContext(Dispatchers.IO) {
+        val fp = ensureCertFp()
+        val totalBytes = files.sumOf { it.size }
+        val offer = HubOfferRequest(
+            targetDeviceId = targetDeviceId,
+            targetName = targetName,
+            senderName = senderName,
+            destination = destination,
+            kind = OfferKind.FILES,
+            items = files.map { OfferItem(path = it.filename, size = it.size) }
+        )
+        val offerReq = Request.Builder()
+            .url("${baseUrl()}/v2/hub/offers")
+            .post(FerryJson.encodeToString(offer).toRequestBody(JSON_MEDIA))
+            .apply { applyAuth(this, "POST", "/v2/hub/offers", fp) }
+            .build()
+        val accepted: HubOfferResponse = executeJson(offerReq)
+        val bundleId = accepted.bundleId
+        val uploadToken = accepted.uploadToken
+            ?: throw FerryClientException(FerryClientException.Kind.SERVER_ERROR, "Hub did not accept buffered upload")
+
+        val committedItems = mutableListOf<CommitItem>()
+        var completedBytes = 0L
+        var totalWireSec = 0.0
+
+        try {
+            for ((idx, item) in files.withIndex()) {
+                checkCancelled()
+                onProgress?.invoke(
+                    TransferProgress(
+                        currentFile = "Preparing ${item.filename}…",
+                        bytesSent = completedBytes,
+                        totalBytes = totalBytes,
+                        bytesPerSecond = 0.0,
+                        itemIndex = idx,
+                        totalItems = files.size
+                    )
+                )
+                val (localSha, verifiedSize) = item.openStream().use { FerryCrypto.sha256Stream(it) }
+                checkCancelled()
+
+                val itemPath = "/v2/hub/bundles/$bundleId/items/$idx"
+                val itemStartMs = System.currentTimeMillis()
+                val baseCompleted = completedBytes
+
+                val streamBody = object : RequestBody() {
+                    override fun contentType() = OCTET_MEDIA
+                    override fun contentLength() = verifiedSize
+                    override fun isOneShot() = true
+                    override fun writeTo(sink: BufferedSink) {
+                        val buf = ByteArray(64 * 1024)
+                        var sent = 0L
+                        var lastEmitMs = 0L
+                        var windowStartMs = System.currentTimeMillis()
+                        var windowBytes = 0L
+                        var smoothedBps = 0.0
+
+                        item.openStream().use { inp ->
+                            while (true) {
+                                if (cancelled.get()) throw java.io.IOException("Cancelled")
+                                val n = inp.read(buf)
+                                if (n <= 0) break
+                                sink.write(buf, 0, n)
+                                sent += n
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmitMs >= 100L || sent >= verifiedSize) {
+                                    lastEmitMs = now
+                                    val dtSec = (now - windowStartMs) / 1000.0
+                                    if (dtSec >= 0.35) {
+                                        val inst = (sent - windowBytes) / dtSec
+                                        smoothedBps = if (smoothedBps == 0.0) inst else smoothedBps * 0.3 + inst * 0.7
+                                        windowStartMs = now
+                                        windowBytes = sent
+                                    }
+                                    val bps = if (smoothedBps > 0.0) {
+                                        smoothedBps
+                                    } else {
+                                        sent / ((now - itemStartMs) / 1000.0).coerceAtLeast(0.05)
+                                    }
+                                    onProgress?.invoke(
+                                        TransferProgress(
+                                            currentFile = item.filename,
+                                            bytesSent = baseCompleted + sent,
+                                            totalBytes = totalBytes,
+                                            bytesPerSecond = bps,
+                                            itemIndex = idx,
+                                            totalItems = files.size
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val putReq = Request.Builder()
+                    .url("${baseUrl()}$itemPath")
+                    .put(streamBody)
+                    .apply { applyAuth(this, "PUT", itemPath, fp, uploadToken = uploadToken) }
+                    .build()
+
+                val receipt: ItemUploadResponse = executeJson(putReq)
+                totalWireSec += ((System.currentTimeMillis() - itemStartMs) / 1000.0).coerceAtLeast(0.001)
+                if (receipt.index != idx || receipt.size != verifiedSize || receipt.sha256 != localSha) {
+                    throw FerryClientException(
+                        FerryClientException.Kind.HASH_MISMATCH,
+                        "Verification failed for ${item.filename}"
+                    )
+                }
+                completedBytes += verifiedSize
+                onProgress?.invoke(
+                    TransferProgress(
+                        currentFile = item.filename,
+                        bytesSent = completedBytes,
+                        totalBytes = totalBytes,
+                        bytesPerSecond = completedBytes / totalWireSec.coerceAtLeast(0.05),
+                        itemIndex = idx + 1,
+                        totalItems = files.size
+                    )
+                )
+                committedItems.add(CommitItem(index = idx, sha256 = localSha))
+            }
+        } catch (e: Exception) {
+            sendHubCancelCleanup(bundleId, uploadToken, fp)
+            throw e
+        }
+
+        val commitPath = "/v2/hub/bundles/$bundleId/commit"
+        val commitReq = Request.Builder()
+            .url("${baseUrl()}$commitPath")
+            .post(FerryJson.encodeToString(CommitRequest(committedItems)).toRequestBody(JSON_MEDIA))
+            .apply { applyAuth(this, "POST", commitPath, fp, uploadToken = uploadToken) }
+            .build()
+        executeJson(commitReq)
+    }
+
+    private fun sendHubCancelCleanup(bundleId: String, uploadToken: String, serverCertFp: String) {
+        runCatching {
+            val path = "/v2/hub/bundles/$bundleId"
+            val cleanupClient = FerryClient(host, port, deviceId, fleetKey, timeoutSec = 3L)
+            val delReq = Request.Builder()
+                .url("${cleanupClient.baseUrl()}$path")
+                .delete()
+                .apply { cleanupClient.applyAuth(this, "DELETE", path, serverCertFp, uploadToken = uploadToken) }
+                .build()
+            cleanupClient.http.newCall(delReq).execute().close()
+        }
+    }
+
+    suspend fun getHubPending(): HubPendingResponse = withContext(Dispatchers.IO) {
+        val fp = ensureCertFp()
+        val req = Request.Builder()
+            .url("${baseUrl()}/v2/hub/pending")
+            .get()
+            .apply { applyAuth(this, "GET", "/v2/hub/pending", fp) }
+            .build()
+        executeJson(req)
+    }
+
+    suspend fun downloadHubItemToFile(
+        bundleId: String,
+        index: Int,
+        expectedSha256: String,
+        destFile: File
+    ): Long = withContext(Dispatchers.IO) {
+        val fp = ensureCertFp()
+        val path = "/v2/hub/bundles/$bundleId/items/$index"
+        val req = Request.Builder()
+            .url("${baseUrl()}$path")
+            .get()
+            .apply { applyAuth(this, "GET", path, fp) }
+            .build()
+        val call = http.newCall(req)
+        activeCall.set(call)
+        try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw FerryClientException(FerryClientException.Kind.SERVER_ERROR, "Hub download HTTP ${resp.code}")
+                }
+                val body = resp.body
+                    ?: throw FerryClientException(FerryClientException.Kind.NETWORK, "Empty hub download body")
+                val md = MessageDigest.getInstance("SHA-256")
+                val buf = ByteArray(64 * 1024)
+                var total = 0L
+                FileOutputStream(destFile).use { fos ->
+                    body.byteStream().use { inp ->
+                        while (true) {
+                            val n = inp.read(buf)
+                            if (n <= 0) break
+                            md.update(buf, 0, n)
+                            fos.write(buf, 0, n)
+                            total += n
+                        }
+                    }
+                    fos.fd.sync()
+                }
+                val actualSha = FerryCrypto.toHex(md.digest())
+                if (!FerryCrypto.constantTimeEqualHex(actualSha, expectedSha256)) {
+                    destFile.delete()
+                    throw FerryClientException(FerryClientException.Kind.HASH_MISMATCH, "Hub item SHA-256 mismatch")
+                }
+                total
+            }
+        } finally {
+            activeCall.compareAndSet(call, null)
+        }
+    }
+
+    suspend fun ackHubBundle(bundleId: String) = withContext(Dispatchers.IO) {
+        val fp = ensureCertFp()
+        val path = "/v2/hub/bundles/$bundleId/ack"
+        val req = Request.Builder()
+            .url("${baseUrl()}$path")
+            .post(ByteArray(0).toRequestBody(null))
+            .apply { applyAuth(this, "POST", path, fp) }
+            .build()
+        val call = http.newCall(req)
+        call.execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw FerryClientException(FerryClientException.Kind.SERVER_ERROR, "Hub ack HTTP ${resp.code}")
+            }
         }
     }
 

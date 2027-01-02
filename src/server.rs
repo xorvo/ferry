@@ -7,7 +7,7 @@ use crate::{
     },
     desktop,
     discovery::{self, MdnsAdvParams, MdnsAdvertiser},
-    expiry,
+    expiry, hub,
     model::{
         Config, Destination, MAX_FOLDER_ITEMS, MAX_JSON_BYTES, MAX_TEXT_BYTES, PeerCache, Policy,
         control_socket_path, display_name, home, lock_file, platform_name, valid_filename,
@@ -17,18 +17,22 @@ use crate::{
         ActiveTransferProgress, CommitRequest, CommitResponse, ControlRequest, ControlResponse,
         DaemonStateSnapshot, ErrorResponse, FleetBundle, FleetJoinRequest,
         FleetJoinRequestResponse, FleetJoinStatusResponse, FleetPeerInfo, FleetPeersResponse,
-        FleetPeersSyncRequest, InfoResponse, ItemUploadResponse, JoinFinishRequest,
-        JoinFinishResponse, JoinStartRequest, JoinStartResponse, OfferDecision, OfferKind,
-        OfferRequest, OfferResponse, PROTOCOL_VERSION, PendingJoinSummary, PendingOfferSummary,
-        RecentReceived, TransferStatusResponse,
+        FleetPeersSyncRequest, HubBundleItem, HubBundleSummary, HubCommitResponse,
+        HubOfferRequest, HubOfferResponse, HubPendingResponse, InfoResponse, ItemUploadResponse,
+        JoinFinishRequest, JoinFinishResponse, JoinStartRequest, JoinStartResponse, OfferDecision,
+        OfferKind, OfferRequest, OfferResponse, PROTOCOL_VERSION, PendingJoinSummary,
+        PendingOfferSummary, RecentReceived, SavedItem, TransferStatusResponse,
     },
     storage::{self, StagedFolderItem},
 };
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::{
-    Method, Request, Response, StatusCode, body::Incoming, header::HeaderMap, server::conn::http1,
+    Method, Request, Response, StatusCode,
+    body::{Body, Frame, Incoming, SizeHint},
+    header::HeaderMap,
+    server::conn::http1,
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
@@ -36,20 +40,23 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, Permissions},
+    io,
     net::SocketAddr,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::PathBuf,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    task::{Context as TaskContext, Poll},
     time::{Duration, Instant},
 };
 use tempfile::{NamedTempFile, TempDir};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter},
     net::{TcpListener, UnixListener},
-    sync::oneshot,
+    sync::{mpsc, oneshot},
 };
 use tokio_rustls::TlsAcceptor;
 use x25519_dalek::PublicKey as X25519Public;
@@ -271,10 +278,70 @@ struct PendingJoinRequest {
     state: PendingJoinState,
 }
 
+struct HubStagedSlot {
+    path: String,
+    expected_size: u64,
+    uploaded: bool,
+    sha256: Option<String>,
+}
+
+struct ActiveHubUpload {
+    upload_token: String,
+    target_device_id: String,
+    target_name: String,
+    sender_device_id: String,
+    sender_name: String,
+    destination: Destination,
+    kind: OfferKind,
+    root_name: Option<String>,
+    empty_dirs: Vec<String>,
+    slots: Vec<HubStagedSlot>,
+    total_bytes: u64,
+    created: Instant,
+    created_at: u64,
+    expires_at: u64,
+}
+
+type RespBody = BoxBody<Bytes, io::Error>;
+
+fn box_resp(r: Response<Full<Bytes>>) -> Response<RespBody> {
+    r.map(|b| b.map_err(|never| match never {}).boxed())
+}
+
+struct FileStreamBody {
+    rx: mpsc::Receiver<std::result::Result<Bytes, io::Error>>,
+    remaining: u64,
+}
+
+impl Body for FileStreamBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                self.remaining = self.remaining.saturating_sub(chunk.len() as u64);
+                Poll::Ready(Some(Ok(Frame::data(chunk))))
+            }
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining)
+    }
+}
+
 struct ServerState {
     identity: Identity,
     port: u16,
     transfers: Mutex<HashMap<String, ActiveTransfer>>,
+    hub_uploads: Mutex<HashMap<String, ActiveHubUpload>>,
     pending_offers: Mutex<HashMap<String, PendingOffer>>,
     pending_joins: Mutex<HashMap<String, PendingJoinRequest>>,
     recent_received: Mutex<Vec<RecentReceived>>,
@@ -356,6 +423,7 @@ impl ServerState {
                     fleet_name: fleet_prefix.as_ref().map(|_| fname.as_str()),
                     fleet_visible: cfg.fleet_visible,
                     can_approve_joins: cfg.can_approve_joins,
+                    can_buffer: fleet_prefix.is_some() && cfg.fleet_hub,
                     policy: cfg.policy,
                     inviting: inv,
                 });
@@ -414,6 +482,17 @@ impl ServerState {
         let mut transfers = self.transfers.lock().expect("transfers mutex");
         transfers.retain(|_, t| t.created.elapsed() < Duration::from_secs(STAGING_TTL_SECS));
         drop(transfers);
+        let mut hub_ups = self.hub_uploads.lock().expect("hub_uploads mutex");
+        let stale_ids: Vec<String> = hub_ups
+            .iter()
+            .filter(|(_, u)| u.created.elapsed() >= Duration::from_secs(STAGING_TTL_SECS))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale_ids {
+            hub_ups.remove(&id);
+            hub::remove_staging(&id);
+        }
+        drop(hub_ups);
         let mut pending = self.pending_offers.lock().expect("pending mutex");
         pending.retain(|_, p| p.created.elapsed() < Duration::from_secs(PENDING_TTL_SECS + 60));
         drop(pending);
@@ -498,6 +577,7 @@ impl ServerState {
             .collect();
         let inbox_path = home()?.join("Ferry/Inbox").to_string_lossy().into_owned();
         let fleet_name = fk.as_ref().map(|_| cfg.effective_fleet_name());
+        let (hub_queued_count, hub_queued_bytes, hub_queued_bundles) = hub::queue_snapshot(now);
         Ok(DaemonStateSnapshot {
             device_id: self.identity.device_id.clone(),
             name: cfg.name.clone(),
@@ -507,6 +587,10 @@ impl ServerState {
             fleet_name,
             fleet_visible: cfg.fleet_visible,
             can_approve_joins: cfg.can_approve_joins,
+            fleet_hub: cfg.fleet_hub,
+            hub_queued_count,
+            hub_queued_bytes,
+            hub_queued_bundles,
             fleet_token: fk.as_ref().map(FleetKey::to_token),
             active_invite_pin,
             invite_expires_at,
@@ -564,6 +648,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
                 fleet_name: fleet_prefix.as_ref().map(|_| fname.as_str()),
                 fleet_visible: cfg.fleet_visible,
                 can_approve_joins: cfg.can_approve_joins,
+                can_buffer: fleet_prefix.is_some() && cfg.fleet_hub,
                 policy: cfg.policy,
                 inviting: false,
             },
@@ -582,6 +667,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         identity,
         port: local_addr.port(),
         transfers: Mutex::new(HashMap::new()),
+        hub_uploads: Mutex::new(HashMap::new()),
         pending_offers: Mutex::new(HashMap::new()),
         pending_joins: Mutex::new(HashMap::new()),
         recent_received: Mutex::new(Vec::new()),
@@ -613,19 +699,71 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         None
     };
 
-    // Initial expiry sweep + 30s periodic maintenance loop
-    let _ = expiry::sweep(expiry::now().unwrap_or(0));
+    // Initial expiry + hub spool sweep + 30s periodic maintenance loop
+    let initial_now = expiry::now().unwrap_or(0);
+    let _ = expiry::sweep(initial_now);
+    let _ = hub::sweep(initial_now);
     let maint_state = state.clone();
     let maint_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         loop {
             interval.tick().await;
-            if let Ok(now) = expiry::now()
-                && let Err(e) = expiry::sweep(now)
-            {
-                eprintln!("ferry: expiry sweep error: {e:#}");
+            if let Ok(now) = expiry::now() {
+                if let Err(e) = expiry::sweep(now) {
+                    eprintln!("ferry: expiry sweep error: {e:#}");
+                }
+                if let Err(e) = hub::sweep(now) {
+                    eprintln!("ferry: hub sweep error: {e:#}");
+                }
             }
             maint_state.cleanup_stale();
+        }
+    });
+
+    // Background Hub Auto-Pull loop: periodically checks known online Fleet Hubs
+    // and pulls any buffered transfers addressed to this device.
+    let pull_state = state.clone();
+    let pull_enabled = opts.enable_mdns;
+    let pull_task = tokio::spawn(async move {
+        if !pull_enabled {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            interval.tick().await;
+            let Ok(cfg) = Config::read() else { continue };
+            if cfg.fleet_key.is_none() {
+                continue;
+            }
+            let Ok(cache) = PeerCache::read() else {
+                continue;
+            };
+            let fk = cfg
+                .fleet_key
+                .as_deref()
+                .and_then(|h| FleetKey::from_hex(h).ok());
+            for cached in cache.peers.values() {
+                if cached.device_id == pull_state.identity.device_id {
+                    continue;
+                }
+                for &addr in &cached.addrs {
+                    if let Ok((info, true)) =
+                        discovery::probe_one(addr, &pull_state.identity.device_id, fk.clone()).await
+                    {
+                        if info.can_buffer {
+                            let _ = pull_pending_from_hub_addr(
+                                addr,
+                                &pull_state.identity,
+                                &cfg,
+                                Some(&pull_state),
+                            )
+                            .await;
+                        }
+                        break;
+                    }
+                }
+            }
         }
     });
 
@@ -658,6 +796,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
             }
         }
         maint_task.abort();
+        pull_task.abort();
         if let Some(p) = control_sock {
             let _ = fs::remove_file(p);
         }
@@ -753,6 +892,7 @@ async fn handle_control(stream: tokio::net::UnixStream, state: Arc<ServerState>)
             fleet_name,
             fleet_visible,
             can_approve_joins,
+            fleet_hub,
             create_if_missing,
         }) => {
             let res = Config::edit(|c| {
@@ -768,6 +908,9 @@ async fn handle_control(stream: tokio::net::UnixStream, state: Arc<ServerState>)
                 }
                 if let Some(can) = can_approve_joins {
                     c.can_approve_joins = can;
+                }
+                if let Some(hub_on) = fleet_hub {
+                    c.fleet_hub = hub_on;
                 }
                 Ok(())
             });
@@ -1394,7 +1537,7 @@ fn resolve_pending_offer(
     Ok(())
 }
 
-async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Response<Full<Bytes>> {
+async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Response<RespBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let query = req.uri().query().map(ToOwned::to_owned);
@@ -1403,45 +1546,45 @@ async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Response<Full
     let cfg = match Config::read() {
         Ok(c) => c,
         Err(e) => {
-            return err_resp(
+            return box_resp(err_resp(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Config error: {e}"),
-            );
+            ));
         }
     };
 
     if method == Method::GET && path == "/v2/info" {
-        return handle_info(&state, &cfg, query.as_deref());
+        return box_resp(handle_info(&state, &cfg, query.as_deref()));
     }
     if method == Method::POST && path == "/v2/join/start" {
         let req_body: JoinStartRequest = match read_json_body(req.into_body()).await {
             Ok(v) => v,
-            Err(r) => return r,
+            Err(r) => return box_resp(r),
         };
-        return handle_join_start(&state, req_body);
+        return box_resp(handle_join_start(&state, req_body));
     }
     if method == Method::POST && path == "/v2/join/finish" {
         let req_body: JoinFinishRequest = match read_json_body(req.into_body()).await {
             Ok(v) => v,
-            Err(r) => return r,
+            Err(r) => return box_resp(r),
         };
-        return handle_join_finish(&state, &cfg, req_body);
+        return box_resp(handle_join_finish(&state, &cfg, req_body));
     }
     if method == Method::POST && path == "/v2/fleet/join-request" {
         let req_body: FleetJoinRequest = match read_json_body(req.into_body()).await {
             Ok(v) => v,
-            Err(r) => return r,
+            Err(r) => return box_resp(r),
         };
-        return handle_fleet_join_request(state.clone(), &cfg, req_body);
+        return box_resp(handle_fleet_join_request(state.clone(), &cfg, req_body));
     }
     if let Some(rest) = path.strip_prefix("/v2/fleet/join-request/") {
         let parts: Vec<&str> = rest.split('/').collect();
         match (method.clone(), parts.as_slice()) {
             (Method::GET, [req_id, "status"]) => {
-                return handle_fleet_join_status(&state, req_id, &headers);
+                return box_resp(handle_fleet_join_status(&state, req_id, &headers));
             }
             (Method::DELETE, [req_id]) => {
-                return handle_fleet_join_cancel(&state, req_id, &headers);
+                return box_resp(handle_fleet_join_cancel(&state, req_id, &headers));
             }
             _ => {}
         }
@@ -1449,23 +1592,29 @@ async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Response<Full
 
     let trust = match verify_request_trust(&state, &cfg, &method, &path, &headers) {
         Ok(t) => t,
-        Err(r) => return r,
+        Err(r) => return box_resp(r),
     };
 
     if method == Method::GET && path == "/v2/fleet/peers" {
         if trust != AuthTrust::Fleet {
-            return err_resp(StatusCode::FORBIDDEN, "Fleet authentication required");
+            return box_resp(err_resp(
+                StatusCode::FORBIDDEN,
+                "Fleet authentication required",
+            ));
         }
-        return handle_fleet_peers(&state, &cfg);
+        return box_resp(handle_fleet_peers(&state, &cfg));
     }
 
     if method == Method::POST && path == "/v2/fleet/peers" {
         if trust != AuthTrust::Fleet {
-            return err_resp(StatusCode::FORBIDDEN, "Fleet authentication required");
+            return box_resp(err_resp(
+                StatusCode::FORBIDDEN,
+                "Fleet authentication required",
+            ));
         }
         let sync_req: FleetPeersSyncRequest = match read_json_body(req.into_body()).await {
             Ok(v) => v,
-            Err(r) => return r,
+            Err(r) => return box_resp(r),
         };
         let sender_id = headers
             .get("x-ferry-device-id")
@@ -1478,20 +1627,88 @@ async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Response<Full
             now,
             sender_id,
         );
-        return handle_fleet_peers(&state, &cfg);
+        return box_resp(handle_fleet_peers(&state, &cfg));
+    }
+
+    // Fleet Hub Buffer endpoints (/v2/hub/...) — Fleet-authenticated only
+    if path.starts_with("/v2/hub/") {
+        if trust != AuthTrust::Fleet {
+            return box_resp(err_resp(
+                StatusCode::FORBIDDEN,
+                "Fleet authentication required for Hub buffer",
+            ));
+        }
+        if !cfg.fleet_hub {
+            return box_resp(err_resp(
+                StatusCode::FORBIDDEN,
+                "This device is not configured as a Fleet Hub",
+            ));
+        }
+        let caller_id = headers
+            .get("x-ferry-device-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        if method == Method::POST && path == "/v2/hub/offers" {
+            let offer: HubOfferRequest = match read_json_body(req.into_body()).await {
+                Ok(v) => v,
+                Err(r) => return box_resp(r),
+            };
+            return box_resp(handle_hub_offer(&state, &cfg, caller_id, offer));
+        }
+        if method == Method::GET && path == "/v2/hub/pending" {
+            return box_resp(handle_hub_pending(&cfg, &caller_id));
+        }
+        if let Some(rest) = path.strip_prefix("/v2/hub/bundles/") {
+            let parts: Vec<&str> = rest.split('/').collect();
+            match (method.clone(), parts.as_slice()) {
+                (Method::PUT, [bundle_id, "items", index_str]) => {
+                    let Ok(index) = index_str.parse::<usize>() else {
+                        return box_resp(err_resp(StatusCode::BAD_REQUEST, "Invalid item index"));
+                    };
+                    return box_resp(
+                        handle_hub_upload_item(state, bundle_id, index, &headers, req.into_body())
+                            .await,
+                    );
+                }
+                (Method::POST, [bundle_id, "commit"]) => {
+                    let commit_req: CommitRequest = match read_json_body(req.into_body()).await {
+                        Ok(v) => v,
+                        Err(r) => return box_resp(r),
+                    };
+                    return box_resp(handle_hub_commit(
+                        &state, &cfg, bundle_id, &headers, commit_req,
+                    ));
+                }
+                (Method::GET, [bundle_id, "items", index_str]) => {
+                    let Ok(index) = index_str.parse::<usize>() else {
+                        return box_resp(err_resp(StatusCode::BAD_REQUEST, "Invalid item index"));
+                    };
+                    return handle_hub_download_item(bundle_id, index, &caller_id).await;
+                }
+                (Method::POST, [bundle_id, "ack"]) => {
+                    return box_resp(handle_hub_ack(bundle_id, &caller_id));
+                }
+                (Method::DELETE, [bundle_id]) => {
+                    return box_resp(handle_hub_delete(&state, bundle_id, &headers, &caller_id));
+                }
+                _ => {}
+            }
+        }
+        return box_resp(err_resp(StatusCode::NOT_FOUND, "Unknown Ferry Hub endpoint"));
     }
 
     if method == Method::POST && path == "/v2/offers" {
         let offer: OfferRequest = match read_json_body(req.into_body()).await {
             Ok(v) => v,
-            Err(r) => return r,
+            Err(r) => return box_resp(r),
         };
         let sender_device_id = headers
             .get("x-ferry-device-id")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_owned();
-        return match (cfg.policy, trust) {
+        return box_resp(match (cfg.policy, trust) {
             (_, AuthTrust::Fleet) | (Policy::Open, AuthTrust::Unauthenticated) => {
                 handle_offer(&state, &cfg, offer)
             }
@@ -1502,37 +1719,38 @@ async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Response<Full
                 StatusCode::FORBIDDEN,
                 "This device only accepts Fleet devices. Join its Fleet or switch its receive policy to Ask.",
             ),
-        };
+        });
     }
 
     if let Some(rest) = path.strip_prefix("/v2/transfers/") {
         let parts: Vec<&str> = rest.split('/').collect();
         match (method, parts.as_slice()) {
             (Method::GET, [transfer_id, "status"]) => {
-                return handle_transfer_status(&state, transfer_id, &headers);
+                return box_resp(handle_transfer_status(&state, transfer_id, &headers));
             }
             (Method::PUT, [transfer_id, "items", index_str]) => {
                 let Ok(index) = index_str.parse::<usize>() else {
-                    return err_resp(StatusCode::BAD_REQUEST, "Invalid item index");
+                    return box_resp(err_resp(StatusCode::BAD_REQUEST, "Invalid item index"));
                 };
-                return handle_upload_item(state, transfer_id, index, &headers, req.into_body())
-                    .await;
+                return box_resp(
+                    handle_upload_item(state, transfer_id, index, &headers, req.into_body()).await,
+                );
             }
             (Method::POST, [transfer_id, "commit"]) => {
                 let commit_req: CommitRequest = match read_json_body(req.into_body()).await {
                     Ok(v) => v,
-                    Err(r) => return r,
+                    Err(r) => return box_resp(r),
                 };
-                return handle_commit(&state, transfer_id, &headers, commit_req);
+                return box_resp(handle_commit(&state, transfer_id, &headers, commit_req));
             }
             (Method::DELETE, [transfer_id]) => {
-                return handle_cancel(&state, transfer_id, &headers);
+                return box_resp(handle_cancel(&state, transfer_id, &headers));
             }
             _ => {}
         }
     }
 
-    err_resp(StatusCode::NOT_FOUND, "Unknown Ferry endpoint")
+    box_resp(err_resp(StatusCode::NOT_FOUND, "Unknown Ferry endpoint"))
 }
 
 fn handle_info(state: &ServerState, cfg: &Config, query: Option<&str>) -> Response<Full<Bytes>> {
@@ -1576,6 +1794,7 @@ fn handle_info(state: &ServerState, cfg: &Config, query: Option<&str>) -> Respon
         },
         fleet_visible: visible,
         can_approve_joins: visible && cfg.can_approve_joins,
+        can_buffer: has_fleet && cfg.fleet_hub,
         ips,
         folders: cfg.folder_names(),
         temporary: true, // daemon itself runs the expiry loop
@@ -2576,4 +2795,729 @@ fn handle_join_finish(
             fleet_id: fleet_key.fleet_id(),
         },
     )
+}
+
+// MARK: - Fleet Hub Buffer Handlers
+
+fn handle_hub_offer(
+    state: &ServerState,
+    cfg: &Config,
+    sender_device_id: String,
+    offer: HubOfferRequest,
+) -> Response<Full<Bytes>> {
+    if offer.target_device_id.trim().is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Missing target_device_id");
+    }
+    if offer.target_device_id == state.identity.device_id {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Target is this Hub itself — send directly via /v2/offers",
+        );
+    }
+    let now = expiry::now().unwrap_or(0);
+    let expires_at = now.saturating_add(cfg.hub_ttl_secs.max(300));
+    let bundle_id = random_hex(16);
+
+    match offer.kind {
+        OfferKind::Text => {
+            let Some(text) = offer.text else {
+                return err_resp(StatusCode::BAD_REQUEST, "Missing text payload");
+            };
+            if text.len() > MAX_TEXT_BYTES {
+                return err_resp(StatusCode::PAYLOAD_TOO_LARGE, "Text exceeds 1 MiB limit");
+            }
+            let total_bytes = text.len() as u64;
+            if hub::total_used_bytes(now).saturating_add(total_bytes) > cfg.hub_max_bytes {
+                return err_resp(StatusCode::PAYLOAD_TOO_LARGE, "Hub buffer quota reached");
+            }
+            let manifest = HubBundleSummary {
+                bundle_id: bundle_id.clone(),
+                target_device_id: offer.target_device_id,
+                target_name: offer.target_name,
+                sender_device_id,
+                sender_name: offer.sender_name,
+                destination: offer.destination,
+                kind: OfferKind::Text,
+                root_name: None,
+                empty_dirs: Vec::new(),
+                items: Vec::new(),
+                text: Some(text),
+                save: offer.save,
+                total_bytes,
+                created_at: now,
+                expires_at,
+            };
+            if let Err(e) = hub::store_text_bundle(&manifest) {
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Hub spool error: {e}"),
+                );
+            }
+            hub::notify_queued(cfg, &manifest);
+            json_resp(
+                StatusCode::OK,
+                &HubOfferResponse::Queued {
+                    bundle_id,
+                    expires_at,
+                },
+            )
+        }
+        OfferKind::Files | OfferKind::Folder => {
+            if offer.items.is_empty() && offer.empty_dirs.is_empty() {
+                return err_resp(StatusCode::BAD_REQUEST, "No items in hub offer");
+            }
+            if offer.items.len() > MAX_FOLDER_ITEMS {
+                return err_resp(StatusCode::BAD_REQUEST, "Too many items in hub offer");
+            }
+            if offer.kind == OfferKind::Folder {
+                let Some(ref root) = offer.root_name else {
+                    return err_resp(StatusCode::BAD_REQUEST, "Missing folder root_name");
+                };
+                if let Err(e) = valid_filename(root) {
+                    return err_resp(StatusCode::BAD_REQUEST, format!("{e}"));
+                }
+                for dir in &offer.empty_dirs {
+                    if let Err(e) = valid_rel_path(dir) {
+                        return err_resp(StatusCode::BAD_REQUEST, format!("{e}"));
+                    }
+                }
+            }
+            let mut total_bytes = 0u64;
+            let mut slots = Vec::with_capacity(offer.items.len());
+            for item in &offer.items {
+                let valid = if offer.kind == OfferKind::Folder {
+                    valid_rel_path(&item.path).map(|_| ())
+                } else {
+                    valid_filename(&item.path)
+                };
+                if let Err(e) = valid {
+                    return err_resp(StatusCode::BAD_REQUEST, format!("{e}"));
+                }
+                total_bytes = total_bytes.saturating_add(item.size);
+                slots.push(HubStagedSlot {
+                    path: item.path.clone(),
+                    expected_size: item.size,
+                    uploaded: false,
+                    sha256: None,
+                });
+            }
+            let in_flight: u64 = state
+                .hub_uploads
+                .lock()
+                .map(|g| g.values().map(|u| u.total_bytes).sum())
+                .unwrap_or(0);
+            if hub::total_used_bytes(now)
+                .saturating_add(in_flight)
+                .saturating_add(total_bytes)
+                > cfg.hub_max_bytes
+            {
+                return err_resp(StatusCode::PAYLOAD_TOO_LARGE, "Hub buffer quota reached");
+            }
+            if let Err(e) = hub::create_staging(&bundle_id) {
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Hub staging error: {e}"),
+                );
+            }
+            let upload_token = random_hex(16);
+            let active = ActiveHubUpload {
+                upload_token: upload_token.clone(),
+                target_device_id: offer.target_device_id,
+                target_name: offer.target_name,
+                sender_device_id,
+                sender_name: offer.sender_name,
+                destination: offer.destination,
+                kind: offer.kind,
+                root_name: offer.root_name,
+                empty_dirs: offer.empty_dirs,
+                slots,
+                total_bytes,
+                created: Instant::now(),
+                created_at: now,
+                expires_at,
+            };
+            state
+                .hub_uploads
+                .lock()
+                .expect("hub_uploads mutex")
+                .insert(bundle_id.clone(), active);
+            json_resp(
+                StatusCode::OK,
+                &HubOfferResponse::Accepted {
+                    bundle_id,
+                    upload_token,
+                    expires_at,
+                },
+            )
+        }
+    }
+}
+
+async fn handle_hub_upload_item(
+    state: Arc<ServerState>,
+    bundle_id: &str,
+    index: usize,
+    headers: &HeaderMap,
+    mut body: Incoming,
+) -> Response<Full<Bytes>> {
+    let token = headers
+        .get("x-ferry-upload-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let expected_size = {
+        let guard = state.hub_uploads.lock().expect("hub_uploads mutex");
+        let Some(up) = guard.get(bundle_id) else {
+            return err_resp(StatusCode::NOT_FOUND, "Unknown or expired hub bundle");
+        };
+        if !ct_eq_hex(&up.upload_token, token) {
+            return err_resp(StatusCode::FORBIDDEN, "Invalid upload token");
+        }
+        let Some(slot) = up.slots.get(index) else {
+            return err_resp(StatusCode::BAD_REQUEST, "Item index out of range");
+        };
+        if slot.uploaded {
+            return err_resp(StatusCode::CONFLICT, "Item already uploaded");
+        }
+        slot.expected_size
+    };
+
+    let Ok(item_path) = hub::staging_item_path(bundle_id, index) else {
+        return err_resp(StatusCode::BAD_REQUEST, "Invalid bundle_id");
+    };
+    let file = match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&item_path)
+        .await
+    {
+        Ok(f) => f,
+        Err(e) => {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Could not create hub staging file: {e}"),
+            );
+        }
+    };
+    let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut received = 0u64;
+
+    while let Some(frame) = body.frame().await {
+        let frame = match frame {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&item_path).await;
+                return err_resp(StatusCode::BAD_REQUEST, format!("Upload interrupted: {e}"));
+            }
+        };
+        if let Ok(chunk) = frame.into_data() {
+            received = received.saturating_add(chunk.len() as u64);
+            if received > expected_size {
+                let _ = tokio::fs::remove_file(&item_path).await;
+                return err_resp(StatusCode::BAD_REQUEST, "Item exceeded declared size");
+            }
+            hasher.update(&chunk);
+            if let Err(e) = writer.write_all(&chunk).await {
+                let _ = tokio::fs::remove_file(&item_path).await;
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Hub write error: {e}"),
+                );
+            }
+        }
+    }
+    if received != expected_size {
+        let _ = tokio::fs::remove_file(&item_path).await;
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            format!("Size mismatch: got {received}, expected {expected_size}"),
+        );
+    }
+    if let Err(e) = writer.flush().await {
+        let _ = tokio::fs::remove_file(&item_path).await;
+        return err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Hub flush error: {e}"),
+        );
+    }
+    let sha_hex = hex::encode(hasher.finalize());
+    {
+        let mut guard = state.hub_uploads.lock().expect("hub_uploads mutex");
+        let Some(up) = guard.get_mut(bundle_id) else {
+            let _ = fs::remove_file(&item_path);
+            return err_resp(StatusCode::NOT_FOUND, "Hub upload cancelled");
+        };
+        if let Some(slot) = up.slots.get_mut(index) {
+            slot.uploaded = true;
+            slot.sha256 = Some(sha_hex.clone());
+        }
+    }
+    json_resp(
+        StatusCode::OK,
+        &ItemUploadResponse {
+            index,
+            size: expected_size,
+            sha256: sha_hex,
+        },
+    )
+}
+
+fn handle_hub_commit(
+    state: &ServerState,
+    cfg: &Config,
+    bundle_id: &str,
+    headers: &HeaderMap,
+    req: CommitRequest,
+) -> Response<Full<Bytes>> {
+    let token = headers
+        .get("x-ferry-upload-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let up = {
+        let mut guard = state.hub_uploads.lock().expect("hub_uploads mutex");
+        let Some(existing) = guard.get(bundle_id) else {
+            return err_resp(StatusCode::NOT_FOUND, "Unknown or expired hub bundle");
+        };
+        if !ct_eq_hex(&existing.upload_token, token) {
+            return err_resp(StatusCode::FORBIDDEN, "Invalid upload token");
+        }
+        guard.remove(bundle_id).unwrap()
+    };
+
+    let expected_hashes: HashMap<usize, &str> = req
+        .items
+        .iter()
+        .map(|i| (i.index, i.sha256.as_str()))
+        .collect();
+    if expected_hashes.len() != up.slots.len() {
+        hub::remove_staging(bundle_id);
+        return err_resp(StatusCode::BAD_REQUEST, "Commit item count mismatch");
+    }
+
+    let mut manifest_items = Vec::with_capacity(up.slots.len());
+    let mut saved = Vec::with_capacity(up.slots.len());
+    for (idx, slot) in up.slots.iter().enumerate() {
+        let Some(actual_sha) = slot.sha256.as_deref() else {
+            hub::remove_staging(bundle_id);
+            return err_resp(StatusCode::BAD_REQUEST, format!("Item {idx} not uploaded"));
+        };
+        if expected_hashes.get(&idx).copied() != Some(actual_sha) {
+            hub::remove_staging(bundle_id);
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                format!("SHA-256 mismatch on item {idx}"),
+            );
+        }
+        manifest_items.push(HubBundleItem {
+            index: idx,
+            path: slot.path.clone(),
+            size: slot.expected_size,
+            sha256: actual_sha.to_owned(),
+        });
+        saved.push(SavedItem {
+            requested: slot.path.clone(),
+            saved_as: slot.path.clone(),
+            size: slot.expected_size,
+            sha256: actual_sha.to_owned(),
+            expires: Some(up.expires_at),
+        });
+    }
+
+    let manifest = HubBundleSummary {
+        bundle_id: bundle_id.to_owned(),
+        target_device_id: up.target_device_id,
+        target_name: up.target_name,
+        sender_device_id: up.sender_device_id,
+        sender_name: up.sender_name,
+        destination: up.destination,
+        kind: up.kind,
+        root_name: up.root_name,
+        empty_dirs: up.empty_dirs,
+        items: manifest_items,
+        text: None,
+        save: false,
+        total_bytes: up.total_bytes,
+        created_at: up.created_at,
+        expires_at: up.expires_at,
+    };
+    if let Err(e) = hub::commit_bundle(bundle_id, &manifest) {
+        hub::remove_staging(bundle_id);
+        return err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Hub commit failed: {e}"),
+        );
+    }
+    hub::notify_queued(cfg, &manifest);
+    json_resp(
+        StatusCode::OK,
+        &HubCommitResponse {
+            status: "queued".to_owned(),
+            bundle_id: bundle_id.to_owned(),
+            expires_at: up.expires_at,
+            saved,
+        },
+    )
+}
+
+fn handle_hub_pending(cfg: &Config, target_device_id: &str) -> Response<Full<Bytes>> {
+    if target_device_id.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Missing X-Ferry-Device-Id");
+    }
+    let now = expiry::now().unwrap_or(0);
+    let bundles = hub::list_pending_for(target_device_id, now).unwrap_or_default();
+    json_resp(
+        StatusCode::OK,
+        &HubPendingResponse {
+            hub_name: cfg.name.clone(),
+            bundles,
+        },
+    )
+}
+
+async fn handle_hub_download_item(
+    bundle_id: &str,
+    index: usize,
+    caller_device_id: &str,
+) -> Response<RespBody> {
+    let manifest = match hub::read_manifest(bundle_id) {
+        Ok(m) => m,
+        Err(_) => return box_resp(err_resp(StatusCode::NOT_FOUND, "Hub bundle not found")),
+    };
+    if manifest.target_device_id != caller_device_id {
+        return box_resp(err_resp(
+            StatusCode::FORBIDDEN,
+            "Bundle is addressed to a different device",
+        ));
+    }
+    let Some(item) = manifest.items.iter().find(|i| i.index == index) else {
+        return box_resp(err_resp(StatusCode::NOT_FOUND, "Item index not found"));
+    };
+    let Ok(item_path) = hub::committed_item_path(bundle_id, index) else {
+        return box_resp(err_resp(StatusCode::BAD_REQUEST, "Invalid bundle_id"));
+    };
+    let mut file = match tokio::fs::File::open(&item_path).await {
+        Ok(f) => f,
+        Err(_) => return box_resp(err_resp(StatusCode::NOT_FOUND, "Hub item file missing")),
+    };
+    let size = item.size;
+    let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, io::Error>>(8);
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(Ok(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    break;
+                }
+            }
+        }
+    });
+    let body = FileStreamBody {
+        rx,
+        remaining: size,
+    }
+    .boxed();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/octet-stream")
+        .header("content-length", size.to_string())
+        .body(body)
+        .expect("valid stream response")
+}
+
+fn handle_hub_ack(bundle_id: &str, caller_device_id: &str) -> Response<Full<Bytes>> {
+    match hub::ack_bundle(bundle_id, caller_device_id) {
+        Ok(true) => json_resp(StatusCode::OK, &serde_json::json!({ "status": "acked" })),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Bundle not found"),
+        Err(e) => err_resp(StatusCode::FORBIDDEN, format!("{e}")),
+    }
+}
+
+fn handle_hub_delete(
+    state: &ServerState,
+    bundle_id: &str,
+    headers: &HeaderMap,
+    caller_device_id: &str,
+) -> Response<Full<Bytes>> {
+    let token = headers
+        .get("x-ferry-upload-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let removed_staging = {
+        let mut guard = state.hub_uploads.lock().expect("hub_uploads mutex");
+        if let Some(up) = guard.get(bundle_id) {
+            if (!token.is_empty() && ct_eq_hex(&up.upload_token, token))
+                || up.sender_device_id == caller_device_id
+            {
+                guard.remove(bundle_id);
+                true
+            } else {
+                return err_resp(StatusCode::FORBIDDEN, "Not authorized to cancel hub upload");
+            }
+        } else {
+            false
+        }
+    };
+    if removed_staging {
+        hub::remove_staging(bundle_id);
+        return json_resp(
+            StatusCode::OK,
+            &serde_json::json!({ "status": "cancelled" }),
+        );
+    }
+    match hub::delete_bundle(bundle_id, caller_device_id) {
+        Ok(true) => json_resp(StatusCode::OK, &serde_json::json!({ "status": "deleted" })),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Bundle not found"),
+        Err(e) => err_resp(StatusCode::FORBIDDEN, format!("{e}")),
+    }
+}
+
+/// Public entry point for CLI (`ferry fleet pull`) to pull pending bundles from a Hub.
+pub async fn pull_pending_from_hub(
+    hub_addr: SocketAddr,
+    identity: &Identity,
+    cfg: &Config,
+) -> Result<usize> {
+    pull_pending_from_hub_addr(hub_addr, identity, cfg, None).await
+}
+
+/// Pulls all pending buffered bundles addressed to `identity` from a Fleet Hub at `hub_addr`,
+/// verifies SHA-256 on every item, commits them locally, notifies the user, and ACKs the hub.
+async fn pull_pending_from_hub_addr(
+    hub_addr: SocketAddr,
+    identity: &Identity,
+    cfg: &Config,
+    state: Option<&ServerState>,
+) -> Result<usize> {
+    let Some(fk) = cfg
+        .fleet_key
+        .as_deref()
+        .and_then(|h| FleetKey::from_hex(h).ok())
+    else {
+        return Ok(0);
+    };
+    let mut conn = client::ClientConn::connect(
+        hub_addr,
+        identity.device_id.clone(),
+        Some(fk),
+        Duration::from_secs(4),
+    )
+    .await?;
+    let pending = conn.get_hub_pending().await?;
+    if pending.bundles.is_empty() {
+        return Ok(0);
+    }
+
+    let mut delivered = 0usize;
+    for bundle in pending.bundles {
+        let now = expiry::now().unwrap_or(0);
+        let (dest_dir, expires_at) = match &bundle.destination {
+            Destination::Folder(name) => {
+                let d = cfg
+                    .destination_dir(name)
+                    .or_else(|_| cfg.destination_dir("Inbox"))?;
+                (d, None)
+            }
+            Destination::Temporary(lt) => {
+                (expiry::directory()?, Some(now.saturating_add(lt.seconds())))
+            }
+        };
+
+        match bundle.kind {
+            OfferKind::Text => {
+                let Some(text) = bundle.text.as_deref() else {
+                    let _ = conn.ack_hub_bundle(&bundle.bundle_id).await;
+                    continue;
+                };
+                let clipboard_ok = desktop::write_clipboard(text);
+                let saved_path = if bundle.save || !clipboard_ok {
+                    let saved = storage::save_text_file(&dest_dir, text, expires_at)?;
+                    Some(dest_dir.join(saved.saved_as))
+                } else {
+                    None
+                };
+                let preview: String = text.lines().next().unwrap_or("").chars().take(60).collect();
+                let title = if preview.is_empty() {
+                    format!("Text ({})", client::human_bytes(bundle.total_bytes))
+                } else {
+                    preview
+                };
+                let rec = RecentReceived {
+                    id: random_hex(8),
+                    timestamp: now,
+                    sender_name: format!("{} (via {})", bundle.sender_name, pending.hub_name),
+                    kind: OfferKind::Text,
+                    title: title.clone(),
+                    path: saved_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    size: bundle.total_bytes,
+                    destination: bundle.destination.label().to_owned(),
+                };
+                if let Some(st) = state {
+                    st.record_received(rec);
+                    st.notify_desktop(
+                        &format!(
+                            "Ferry · From {} (via {})",
+                            bundle.sender_name, pending.hub_name
+                        ),
+                        &title,
+                    );
+                }
+                conn.ack_hub_bundle(&bundle.bundle_id).await?;
+                delivered += 1;
+            }
+            OfferKind::Files => {
+                let mut staged: Vec<(String, NamedTempFile, u64, String)> = Vec::new();
+                let mut ok = true;
+                for item in &bundle.items {
+                    let tmp = NamedTempFile::new_in(&dest_dir)?;
+                    match conn
+                        .download_hub_item_to_file(
+                            &bundle.bundle_id,
+                            item.index,
+                            &item.sha256,
+                            tmp.path(),
+                        )
+                        .await
+                    {
+                        Ok(sz) => staged.push((item.path.clone(), tmp, sz, item.sha256.clone())),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let mut last_name = String::new();
+                for (req_name, tmp, sz, sha) in staged {
+                    let saved = storage::commit_file_dedup(
+                        tmp,
+                        &dest_dir,
+                        &req_name,
+                        sz,
+                        sha,
+                        expires_at,
+                    )?;
+                    let final_path = dest_dir.join(&saved.saved_as);
+                    last_name = saved.saved_as.clone();
+                    if let Some(st) = state {
+                        st.record_received(RecentReceived {
+                            id: random_hex(8),
+                            timestamp: now,
+                            sender_name: format!("{} (via {})", bundle.sender_name, pending.hub_name),
+                            kind: OfferKind::Files,
+                            title: saved.saved_as,
+                            path: Some(final_path.to_string_lossy().into_owned()),
+                            size: sz,
+                            destination: bundle.destination.label().to_owned(),
+                        });
+                    }
+                }
+                if let Some(st) = state {
+                    let summary = if bundle.items.len() == 1 {
+                        last_name
+                    } else {
+                        format!(
+                            "{} files ({})",
+                            bundle.items.len(),
+                            client::human_bytes(bundle.total_bytes)
+                        )
+                    };
+                    st.notify_desktop(
+                        &format!(
+                            "Ferry · Delivered from {} (via {})",
+                            bundle.sender_name, pending.hub_name
+                        ),
+                        &format!("{summary} → {}", bundle.destination.label()),
+                    );
+                }
+                conn.ack_hub_bundle(&bundle.bundle_id).await?;
+                delivered += 1;
+            }
+            OfferKind::Folder => {
+                let root_name = bundle.root_name.clone().unwrap_or_else(|| "Folder".into());
+                let stage_dir = TempDir::new_in(&dest_dir)?;
+                for empty in &bundle.empty_dirs {
+                    if let Ok(rel) = valid_rel_path(empty) {
+                        let _ = fs::create_dir_all(stage_dir.path().join(rel));
+                    }
+                }
+                let mut ok = true;
+                let mut staged_items = Vec::with_capacity(bundle.items.len());
+                for item in &bundle.items {
+                    let Ok(rel) = valid_rel_path(&item.path) else {
+                        ok = false;
+                        break;
+                    };
+                    let target = stage_dir.path().join(&rel);
+                    if let Some(parent) = target.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    match conn
+                        .download_hub_item_to_file(
+                            &bundle.bundle_id,
+                            item.index,
+                            &item.sha256,
+                            &target,
+                        )
+                        .await
+                    {
+                        Ok(sz) => staged_items.push(StagedFolderItem {
+                            rel_path: item.path.clone(),
+                            staged_path: target,
+                            size: sz,
+                            sha256: item.sha256.clone(),
+                        }),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let staged_root = stage_dir.keep();
+                let (saved_root, _) = storage::commit_folder_dedup(
+                    &staged_root,
+                    &dest_dir,
+                    &root_name,
+                    staged_items,
+                    expires_at,
+                )?;
+                let final_root = dest_dir.join(&saved_root);
+                if let Some(st) = state {
+                    st.record_received(RecentReceived {
+                        id: random_hex(8),
+                        timestamp: now,
+                        sender_name: format!("{} (via {})", bundle.sender_name, pending.hub_name),
+                        kind: OfferKind::Folder,
+                        title: format!("{saved_root}/ ({} files)", bundle.items.len()),
+                        path: Some(final_root.to_string_lossy().into_owned()),
+                        size: bundle.total_bytes,
+                        destination: bundle.destination.label().to_owned(),
+                    });
+                    st.notify_desktop(
+                        &format!(
+                            "Ferry · Delivered from {} (via {})",
+                            bundle.sender_name, pending.hub_name
+                        ),
+                        &format!("{saved_root}/ → {}", bundle.destination.label()),
+                    );
+                }
+                conn.ack_hub_bundle(&bundle.bundle_id).await?;
+                delivered += 1;
+            }
+        }
+    }
+    Ok(delivered)
 }

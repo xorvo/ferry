@@ -18,6 +18,8 @@ pub struct InfoResponse {
     #[serde(default)]
     pub can_approve_joins: bool,
     #[serde(default)]
+    pub can_buffer: bool,
+    #[serde(default)]
     pub ips: Vec<String>,
     pub folders: Vec<String>,
     pub temporary: bool,
@@ -282,6 +284,105 @@ pub struct PendingJoinSummary {
     pub expires_at: u64,
 }
 
+// MARK: - Fleet Hub Buffer Protocol (/v2/hub/...)
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubOfferRequest {
+    pub target_device_id: String,
+    #[serde(default)]
+    pub target_name: String,
+    pub sender_name: String,
+    #[serde(default)]
+    pub destination: Destination,
+    pub kind: OfferKind,
+    #[serde(default)]
+    pub root_name: Option<String>,
+    #[serde(default)]
+    pub empty_dirs: Vec<String>,
+    #[serde(default)]
+    pub items: Vec<OfferItem>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub save: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum HubOfferResponse {
+    Accepted {
+        bundle_id: String,
+        upload_token: String,
+        expires_at: u64,
+    },
+    Queued {
+        bundle_id: String,
+        expires_at: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubCommitResponse {
+    pub status: String,
+    pub bundle_id: String,
+    pub expires_at: u64,
+    #[serde(default)]
+    pub saved: Vec<SavedItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubBundleItem {
+    pub index: usize,
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubBundleSummary {
+    pub bundle_id: String,
+    pub target_device_id: String,
+    #[serde(default)]
+    pub target_name: String,
+    pub sender_device_id: String,
+    pub sender_name: String,
+    #[serde(default)]
+    pub destination: Destination,
+    pub kind: OfferKind,
+    #[serde(default)]
+    pub root_name: Option<String>,
+    #[serde(default)]
+    pub empty_dirs: Vec<String>,
+    #[serde(default)]
+    pub items: Vec<HubBundleItem>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub save: bool,
+    pub total_bytes: u64,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubPendingResponse {
+    pub hub_name: String,
+    #[serde(default)]
+    pub bundles: Vec<HubBundleSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubQueueItemSummary {
+    pub bundle_id: String,
+    pub sender_name: String,
+    pub target_device_id: String,
+    pub target_name: String,
+    pub summary: String,
+    pub total_bytes: u64,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStateSnapshot {
     pub device_id: String,
@@ -296,6 +397,14 @@ pub struct DaemonStateSnapshot {
     pub fleet_visible: bool,
     #[serde(default = "default_true")]
     pub can_approve_joins: bool,
+    #[serde(default = "default_true")]
+    pub fleet_hub: bool,
+    #[serde(default)]
+    pub hub_queued_count: usize,
+    #[serde(default)]
+    pub hub_queued_bytes: u64,
+    #[serde(default)]
+    pub hub_queued_bundles: Vec<HubQueueItemSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fleet_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -345,6 +454,8 @@ pub enum ControlRequest {
         fleet_visible: Option<bool>,
         #[serde(default)]
         can_approve_joins: Option<bool>,
+        #[serde(default)]
+        fleet_hub: Option<bool>,
         #[serde(default)]
         create_if_missing: bool,
     },

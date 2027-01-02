@@ -204,10 +204,46 @@ enum FleetAction {
         /// "on" or "off"
         mode: String,
     },
+    /// Configure whether this device acts as a Fleet Hub (buffers transfers for offline Fleet peers).
+    Hub {
+        /// "on", "off", or "status"
+        mode: String,
+    },
+    /// Pull any pending buffered transfers addressed to this device from online Fleet Hubs.
+    Pull {
+        /// Optional specific Hub address (host[:port]) instead of auto-discovering Hubs.
+        #[arg(long)]
+        from: Option<String>,
+    },
     /// Approve a pending Fleet join request by request ID (or prefix).
     Approve { id: String },
     /// Decline a pending Fleet join request by request ID (or prefix).
     Decline { id: String },
+}
+
+fn pick_best_hub<'a>(
+    peers: &'a [DiscoveredPeer],
+    exclude_device_id: &str,
+) -> Option<&'a DiscoveredPeer> {
+    peers
+        .iter()
+        .filter(|p| {
+            p.online && p.fleet_verified && p.can_buffer && p.device_id != exclude_device_id
+        })
+        .min_by_key(|p| {
+            let is_desktop = matches!(p.platform.as_str(), "macos" | "linux");
+            (!is_desktop, p.via, p.name.to_lowercase())
+        })
+}
+
+fn is_hub_failover_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_lowercase();
+    !(msg.contains("declined")
+        || msg.contains("rejected")
+        || msg.contains("fleet only")
+        || msg.contains("blocked")
+        || msg.contains("cancelled")
+        || msg.contains("403"))
 }
 
 async fn resolve_target(
@@ -217,7 +253,7 @@ async fn resolve_target(
     peers: &[DiscoveredPeer],
 ) -> Result<DiscoveredPeer> {
     let lower = to.to_lowercase();
-    let matches: Vec<&DiscoveredPeer> = peers
+    let online_matches: Vec<&DiscoveredPeer> = peers
         .iter()
         .filter(|p| {
             p.online
@@ -226,13 +262,28 @@ async fn resolve_target(
                     || p.addr.ip().to_string() == to)
         })
         .collect();
-    if matches.len() == 1 {
-        return Ok(matches[0].clone());
+    if online_matches.len() == 1 {
+        return Ok(online_matches[0].clone());
     }
-    if matches.len() > 1 {
+    if online_matches.len() > 1 {
         bail!(
             "Multiple online devices match '{to}'. Use a device ID prefix or explicit host:port."
         );
+    }
+
+    // Match offline Fleet peers when an online Fleet Hub can buffer for them!
+    let offline_matches: Vec<&DiscoveredPeer> = peers
+        .iter()
+        .filter(|p| {
+            !p.online
+                && p.fleet_verified
+                && (p.name.to_lowercase() == lower
+                    || p.device_id.starts_with(&lower)
+                    || p.addr.ip().to_string() == to)
+        })
+        .collect();
+    if offline_matches.len() == 1 {
+        return Ok(offline_matches[0].clone());
     }
 
     // Fallback: direct host[:port] resolution
@@ -272,6 +323,7 @@ async fn resolve_target(
         fleet_name: info.fleet_name,
         fleet_visible: info.fleet_visible,
         can_approve_joins: info.can_approve_joins,
+        can_buffer: info.can_buffer,
         ips: info.ips,
         policy: info.policy,
         inviting: info.inviting,
@@ -332,7 +384,7 @@ async fn run_send_text(
     ensure!(text.len() <= MAX_TEXT_BYTES, "Text exceeds the 1 MiB limit");
     let identity = Identity::load_or_create()?;
     let cfg = Config::read()?;
-    let peers = discover_peers(&identity, &cfg, Duration::from_millis(650), false).await?;
+    let peers = discover_peers(&identity, &cfg, Duration::from_millis(650), true).await?;
     let choice = choice.resolve();
 
     let (peer, dest) = select_peer_and_dest(
@@ -349,14 +401,32 @@ async fn run_send_text(
         return Ok(());
     };
 
+    let hub = if peer.fleet_verified {
+        pick_best_hub(&peers, &peer.device_id)
+    } else {
+        None
+    };
+
     if dry_run {
-        println!(
-            "Dry run · text ({} bytes) → {} ({}) · {}",
-            text.len(),
-            peer.name,
-            peer.via.label(),
-            dest.label()
-        );
+        if !peer.online
+            && let Some(h) = hub
+        {
+            println!(
+                "Dry run · text ({} bytes) → {} (offline · via hub {}) · {}",
+                text.len(),
+                peer.name,
+                h.name,
+                dest.label()
+            );
+        } else {
+            println!(
+                "Dry run · text ({} bytes) → {} ({}) · {}",
+                text.len(),
+                peer.name,
+                peer.via.label(),
+                dest.label()
+            );
+        }
         return Ok(());
     }
 
@@ -364,25 +434,91 @@ async fn run_send_text(
         .fleet_key
         .as_deref()
         .and_then(|h| FleetKey::from_hex(h).ok());
-    let mut conn = ClientConn::connect(
-        peer.addr,
-        identity.device_id.clone(),
-        fk,
-        Duration::from_secs(5),
-    )
-    .await?;
-    let res = conn.send_text(&cfg.name, text, dest, save).await?;
-    match (res.clipboard, res.saved_as) {
-        (true, Some(file)) => println!(
-            "Sent text → {} · copied to clipboard & saved as {file}",
-            peer.name
-        ),
-        (true, None) => println!("Sent text → {} · copied to clipboard", peer.name),
-        (false, Some(file)) => println!("Sent text → {} · saved as {file}", peer.name),
-        (false, None) => println!("Sent text → {}", peer.name),
+
+    if !peer.online {
+        let h = hub.with_context(|| {
+            format!(
+                "{} is offline and no online Fleet Hub is available to buffer this transfer",
+                peer.name
+            )
+        })?;
+        eprintln!(
+            "{} is offline — buffering via hub {} ({})…",
+            peer.name,
+            h.name,
+            h.via.label()
+        );
+        let mut hub_conn = ClientConn::connect(
+            h.addr,
+            identity.device_id.clone(),
+            fk,
+            Duration::from_secs(5),
+        )
+        .await?;
+        let _ = hub_conn
+            .send_text_via_hub(&peer.device_id, &peer.name, &cfg.name, text, dest, save)
+            .await?;
+        println!(
+            "Queued text on hub {} for {} · delivers automatically when online",
+            h.name, peer.name
+        );
+        return Ok(());
     }
-    maybe_save_trusted_fleet(res.received_fleet_token.as_deref(), &peer.name).await;
-    Ok(())
+
+    let direct_res: Result<ferry::client::TextSendResult> = async {
+        let mut conn = ClientConn::connect(
+            peer.addr,
+            identity.device_id.clone(),
+            fk.clone(),
+            Duration::from_secs(5),
+        )
+        .await?;
+        conn.send_text(&cfg.name, text.clone(), dest.clone(), save)
+            .await
+    }
+    .await;
+
+    match direct_res {
+        Ok(res) => {
+            match (res.clipboard, res.saved_as) {
+                (true, Some(file)) => println!(
+                    "Sent text → {} · copied to clipboard & saved as {file}",
+                    peer.name
+                ),
+                (true, None) => println!("Sent text → {} · copied to clipboard", peer.name),
+                (false, Some(file)) => println!("Sent text → {} · saved as {file}", peer.name),
+                (false, None) => println!("Sent text → {}", peer.name),
+            }
+            maybe_save_trusted_fleet(res.received_fleet_token.as_deref(), &peer.name).await;
+            Ok(())
+        }
+        Err(err) => {
+            if is_hub_failover_error(&err)
+                && let Some(h) = hub
+            {
+                eprintln!(
+                    "Direct connection to {} failed ({err:#}) — switching to hub {}…",
+                    peer.name, h.name
+                );
+                let mut hub_conn = ClientConn::connect(
+                    h.addr,
+                    identity.device_id.clone(),
+                    fk,
+                    Duration::from_secs(5),
+                )
+                .await?;
+                let _ = hub_conn
+                    .send_text_via_hub(&peer.device_id, &peer.name, &cfg.name, text, dest, save)
+                    .await?;
+                println!(
+                    "Queued text on hub {} for {} · delivers automatically when online",
+                    h.name, peer.name
+                );
+                return Ok(());
+            }
+            Err(err)
+        }
+    }
 }
 
 async fn select_peer_and_dest(
@@ -597,11 +733,22 @@ async fn run(command: Option<Command>) -> Result<()> {
                 }
                 return Ok(());
             }
+            let any_hub = shown
+                .iter()
+                .find(|p| p.online && p.fleet_verified && p.can_buffer)
+                .map(|p| p.name.clone());
             for p in shown {
                 let badge = if !p.online {
-                    "offline".to_owned()
+                    if p.fleet_verified
+                        && let Some(ref hub_name) = any_hub
+                    {
+                        format!("offline · via hub {hub_name}")
+                    } else {
+                        "offline".to_owned()
+                    }
                 } else {
-                    format!("online · {} ({})", p.via.label(), p.addr.ip())
+                    let hub_tag = if p.can_buffer { " · hub" } else { "" };
+                    format!("online · {} ({}){hub_tag}", p.via.label(), p.addr.ip())
                 };
                 let (trust, access) = if p.fleet_verified {
                     ("●", "auto-accept")
@@ -647,7 +794,7 @@ async fn run(command: Option<Command>) -> Result<()> {
             let payload = prepare_paths(&paths)?;
             let identity = Identity::load_or_create()?;
             let cfg = Config::read()?;
-            let peers = discover_peers(&identity, &cfg, Duration::from_millis(650), false).await?;
+            let peers = discover_peers(&identity, &cfg, Duration::from_millis(650), true).await?;
             let (peer, dest) = select_peer_and_dest(
                 to,
                 choice.resolve(),
@@ -667,16 +814,85 @@ async fn run(command: Option<Command>) -> Result<()> {
                 dest.label(),
                 peer.name
             );
+            let hub = if peer.fleet_verified {
+                pick_best_hub(&peers, &peer.device_id)
+            } else {
+                None
+            };
             if dry_run {
-                println!(
-                    "Dry run · {} → {} ({}) · {}",
-                    payload.summary_label,
+                if !peer.online
+                    && let Some(h) = hub
+                {
+                    println!(
+                        "Dry run · {} → {} (offline · via hub {}) · {}",
+                        payload.summary_label,
+                        peer.name,
+                        h.name,
+                        dest.label()
+                    );
+                } else {
+                    println!(
+                        "Dry run · {} → {} ({}) · {}",
+                        payload.summary_label,
+                        peer.name,
+                        peer.via.label(),
+                        dest.label()
+                    );
+                }
+                return Ok(());
+            }
+            let fk = cfg
+                .fleet_key
+                .as_deref()
+                .and_then(|h| FleetKey::from_hex(h).ok());
+            let total_bytes = payload.total_bytes;
+
+            if !peer.online {
+                let h = hub.with_context(|| {
+                    format!(
+                        "{} is offline and no online Fleet Hub is available to buffer this transfer",
+                        peer.name
+                    )
+                })?;
+                eprintln!(
+                    "{} is offline — buffering {} via hub {} ({}) · {}",
                     peer.name,
-                    peer.via.label(),
+                    payload.summary_label,
+                    h.name,
+                    h.via.label(),
                     dest.label()
+                );
+                let mut hub_conn = ClientConn::connect(
+                    h.addr,
+                    identity.device_id.clone(),
+                    fk,
+                    Duration::from_secs(7),
+                )
+                .await?;
+                let res = hub_conn
+                    .send_payload_via_hub(
+                        &peer.device_id,
+                        &peer.name,
+                        &cfg.name,
+                        payload,
+                        dest.clone(),
+                        true,
+                    )
+                    .await?;
+                println!(
+                    "Queued {} ({}) on hub {} for {} · delivers automatically when online",
+                    if res.saved.len() == 1 {
+                        res.saved[0].saved_as.clone()
+                    } else {
+                        format!("{} files", res.saved.len())
+                    },
+                    client::human_bytes(total_bytes),
+                    h.name,
+                    peer.name
                 );
                 return Ok(());
             }
+
             eprintln!(
                 "Sending {} → {} ({}) · {}",
                 payload.summary_label,
@@ -684,41 +900,84 @@ async fn run(command: Option<Command>) -> Result<()> {
                 peer.via.label(),
                 dest.label()
             );
-            let fk = cfg
-                .fleet_key
-                .as_deref()
-                .and_then(|h| FleetKey::from_hex(h).ok());
-            let mut conn = ClientConn::connect(
-                peer.addr,
-                identity.device_id.clone(),
-                fk,
-                Duration::from_secs(7),
-            )
-            .await?;
-            let total_bytes = payload.total_bytes;
-            let res = conn
-                .send_payload(&cfg.name, payload, dest.clone(), true)
+            let direct_res: Result<ferry::client::PayloadSendResult> = async {
+                let mut conn = ClientConn::connect(
+                    peer.addr,
+                    identity.device_id.clone(),
+                    fk.clone(),
+                    Duration::from_secs(7),
+                )
                 .await?;
-            let saved = res.saved;
-            if saved.len() == 1 {
-                let item = &saved[0];
-                println!(
-                    "Sent {} → {} · {} · {} · SHA-256 verified",
-                    item.saved_as,
-                    peer.name,
-                    dest.label(),
-                    client::human_bytes(item.size)
-                );
-            } else {
-                println!(
-                    "Sent {} files ({}) → {} · {} · SHA-256 verified",
-                    saved.len(),
-                    client::human_bytes(total_bytes),
-                    peer.name,
-                    dest.label()
-                );
+                conn.send_payload(&cfg.name, payload, dest.clone(), true)
+                    .await
             }
-            maybe_save_trusted_fleet(res.received_fleet_token.as_deref(), &peer.name).await;
+            .await;
+
+            match direct_res {
+                Ok(res) => {
+                    let saved = res.saved;
+                    if saved.len() == 1 {
+                        let item = &saved[0];
+                        println!(
+                            "Sent {} → {} · {} · {} · SHA-256 verified",
+                            item.saved_as,
+                            peer.name,
+                            dest.label(),
+                            client::human_bytes(item.size)
+                        );
+                    } else {
+                        println!(
+                            "Sent {} files ({}) → {} · {} · SHA-256 verified",
+                            saved.len(),
+                            client::human_bytes(total_bytes),
+                            peer.name,
+                            dest.label()
+                        );
+                    }
+                    maybe_save_trusted_fleet(res.received_fleet_token.as_deref(), &peer.name).await;
+                }
+                Err(err) => {
+                    if is_hub_failover_error(&err)
+                        && let Some(h) = hub
+                    {
+                        eprintln!(
+                            "Direct connection to {} interrupted ({err:#}) — switching to hub {}…",
+                            peer.name, h.name
+                        );
+                        let fresh_payload = prepare_paths(&paths)?;
+                        let mut hub_conn = ClientConn::connect(
+                            h.addr,
+                            identity.device_id.clone(),
+                            fk,
+                            Duration::from_secs(7),
+                        )
+                        .await?;
+                        let res = hub_conn
+                            .send_payload_via_hub(
+                                &peer.device_id,
+                                &peer.name,
+                                &cfg.name,
+                                fresh_payload,
+                                dest.clone(),
+                                true,
+                            )
+                            .await?;
+                        println!(
+                            "Queued {} ({}) on hub {} for {} · delivers automatically when online",
+                            if res.saved.len() == 1 {
+                                res.saved[0].saved_as.clone()
+                            } else {
+                                format!("{} files", res.saved.len())
+                            },
+                            client::human_bytes(total_bytes),
+                            h.name,
+                            peer.name
+                        );
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
         }
         Command::Clip {
             to,
@@ -781,6 +1040,16 @@ async fn run(command: Option<Command>) -> Result<()> {
                     println!(
                         "Can approve joins · {}",
                         if cfg.can_approve_joins { "yes" } else { "no" }
+                    );
+                    let now = expiry::now().unwrap_or(0);
+                    let (q_count, q_bytes, _) = ferry::hub::queue_snapshot(now);
+                    println!(
+                        "Fleet Hub buffer · {} (cap {}, TTL {}d, currently {} queued / {})",
+                        if cfg.fleet_hub { "enabled" } else { "disabled" },
+                        client::human_bytes(cfg.hub_max_bytes),
+                        cfg.hub_ttl_secs / 86_400,
+                        q_count,
+                        client::human_bytes(q_bytes),
                     );
                 } else {
                     println!(
@@ -846,6 +1115,83 @@ async fn run(command: Option<Command>) -> Result<()> {
                     "Fleet join approval on this device: {}",
                     if can { "enabled" } else { "disabled" }
                 );
+            }
+            FleetAction::Hub { mode } => match mode.to_lowercase().as_str() {
+                "status" => {
+                    let cfg = Config::read()?;
+                    let now = expiry::now().unwrap_or(0);
+                    let (cnt, bytes, items) = ferry::hub::queue_snapshot(now);
+                    println!(
+                        "Fleet Hub · {} · cap {} · TTL {}d · {} queued ({})",
+                        if cfg.fleet_hub { "enabled" } else { "disabled" },
+                        client::human_bytes(cfg.hub_max_bytes),
+                        cfg.hub_ttl_secs / 86_400,
+                        cnt,
+                        client::human_bytes(bytes),
+                    );
+                    for item in items {
+                        println!(
+                            "  {} · {} → {} · {}",
+                            &item.bundle_id[..8],
+                            item.sender_name,
+                            item.target_name,
+                            item.summary
+                        );
+                    }
+                }
+                "on" | "yes" | "true" => {
+                    Config::edit(|cfg| {
+                        cfg.fleet_hub = true;
+                        Ok(())
+                    })?;
+                    notify_daemon_reload().await;
+                    println!("Fleet Hub buffer enabled on this device.");
+                }
+                "off" | "no" | "false" => {
+                    Config::edit(|cfg| {
+                        cfg.fleet_hub = false;
+                        Ok(())
+                    })?;
+                    notify_daemon_reload().await;
+                    println!("Fleet Hub buffer disabled on this device.");
+                }
+                _ => bail!("Expected 'on', 'off', or 'status'"),
+            },
+            FleetAction::Pull { from } => {
+                let identity = Identity::load_or_create()?;
+                let cfg = Config::read()?;
+                let mut total = 0usize;
+                if let Some(raw) = from {
+                    let host_port = if raw.contains(':') {
+                        raw
+                    } else {
+                        format!("{raw}:{DEFAULT_PORT}")
+                    };
+                    let addr: SocketAddr = host_port
+                        .to_socket_addrs()?
+                        .find(|a| a.is_ipv4())
+                        .or_else(|| host_port.to_socket_addrs().ok()?.next())
+                        .context("Could not resolve hub address")?;
+                    total += server::pull_pending_from_hub(addr, &identity, &cfg).await?;
+                } else {
+                    let peers =
+                        discover_peers(&identity, &cfg, Duration::from_millis(650), false).await?;
+                    for p in peers
+                        .iter()
+                        .filter(|p| p.online && p.fleet_verified && p.can_buffer)
+                    {
+                        if let Ok(n) =
+                            server::pull_pending_from_hub(p.addr, &identity, &cfg).await
+                        {
+                            total += n;
+                        }
+                    }
+                }
+                if total == 0 {
+                    println!("No pending buffered transfers in Fleet Hubs.");
+                } else {
+                    println!("Delivered {total} buffered transfer(s) from Fleet Hub.");
+                }
             }
             FleetAction::Approve { ref id } | FleetAction::Decline { ref id } => {
                 let approve = matches!(action, FleetAction::Approve { .. });

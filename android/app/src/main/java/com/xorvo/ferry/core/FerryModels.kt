@@ -172,6 +172,7 @@ data class InfoResponse(
     @SerialName("fleet_name") val fleetName: String? = null,
     @SerialName("fleet_visible") val fleetVisible: Boolean = false,
     @SerialName("can_approve_joins") val canApproveJoins: Boolean = false,
+    @SerialName("can_buffer") val canBuffer: Boolean = false,
     val ips: List<String> = emptyList(),
     val folders: List<String> = listOf("Inbox"),
     val temporary: Boolean = true,
@@ -313,6 +314,69 @@ data class FleetPeersSyncRequest(
 )
 
 @Serializable
+data class HubOfferRequest(
+    @SerialName("target_device_id") val targetDeviceId: String,
+    @SerialName("target_name") val targetName: String = "",
+    @SerialName("sender_name") val senderName: String,
+    val destination: FerryDestination = FerryDestination.Inbox,
+    val kind: OfferKind,
+    @SerialName("root_name") val rootName: String? = null,
+    @SerialName("empty_dirs") val emptyDirs: List<String> = emptyList(),
+    val items: List<OfferItem> = emptyList(),
+    val text: String? = null,
+    val save: Boolean = false
+)
+
+@Serializable
+data class HubOfferResponse(
+    val status: String,
+    @SerialName("bundle_id") val bundleId: String,
+    @SerialName("upload_token") val uploadToken: String? = null,
+    @SerialName("expires_at") val expiresAt: Long = 0L
+)
+
+@Serializable
+data class HubCommitResponse(
+    val status: String,
+    @SerialName("bundle_id") val bundleId: String,
+    @SerialName("expires_at") val expiresAt: Long = 0L,
+    val saved: List<SavedItem> = emptyList()
+)
+
+@Serializable
+data class HubBundleItem(
+    val index: Int,
+    val path: String,
+    val size: Long,
+    val sha256: String
+)
+
+@Serializable
+data class HubBundleSummary(
+    @SerialName("bundle_id") val bundleId: String,
+    @SerialName("target_device_id") val targetDeviceId: String,
+    @SerialName("target_name") val targetName: String = "",
+    @SerialName("sender_device_id") val senderDeviceId: String,
+    @SerialName("sender_name") val senderName: String,
+    val destination: FerryDestination = FerryDestination.Inbox,
+    val kind: OfferKind,
+    @SerialName("root_name") val rootName: String? = null,
+    @SerialName("empty_dirs") val emptyDirs: List<String> = emptyList(),
+    val items: List<HubBundleItem> = emptyList(),
+    val text: String? = null,
+    val save: Boolean = false,
+    @SerialName("total_bytes") val totalBytes: Long = 0L,
+    @SerialName("created_at") val createdAt: Long = 0L,
+    @SerialName("expires_at") val expiresAt: Long = 0L
+)
+
+@Serializable
+data class HubPendingResponse(
+    @SerialName("hub_name") val hubName: String,
+    val bundles: List<HubBundleSummary> = emptyList()
+)
+
+@Serializable
 data class FleetJoinRequest(
     @SerialName("request_id") val requestId: String,
     @SerialName("device_id") val deviceId: String,
@@ -385,6 +449,7 @@ data class FerryPeer(
     val fleetName: String? = null,
     val fleetVisible: Boolean = false,
     val canApproveJoins: Boolean = false,
+    val canBuffer: Boolean = false,
     val ips: List<String> = emptyList(),
     val policy: FerryPolicy,
     val inviting: Boolean,

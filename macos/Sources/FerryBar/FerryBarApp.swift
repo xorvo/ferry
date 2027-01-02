@@ -446,6 +446,7 @@ final class FerryBarModel: ObservableObject {
         fleetName: String? = nil,
         fleetVisible: Bool? = nil,
         canApproveJoins: Bool? = nil,
+        fleetHub: Bool? = nil,
         createIfMissing: Bool = false
     ) {
         let c = client
@@ -455,6 +456,7 @@ final class FerryBarModel: ObservableObject {
                     fleetName: fleetName,
                     fleetVisible: fleetVisible,
                     canApproveJoins: canApproveJoins,
+                    fleetHub: fleetHub,
                     createIfMissing: createIfMissing
                 )
                 DispatchQueue.main.async { self.refresh() }
@@ -981,6 +983,7 @@ private struct FerryMainQueueView: View {
                 let isEmpty = snap.pendingJoinRequests.isEmpty
                     && snap.pendingOffers.isEmpty
                     && snap.activeTransfers.isEmpty
+                    && snap.hubQueuedBundles.isEmpty
                     && snap.recentReceived.isEmpty
                 if isEmpty {
                     emptyBody(snap)
@@ -995,6 +998,9 @@ private struct FerryMainQueueView: View {
                             }
                             ForEach(snap.activeTransfers) { transfer in
                                 activeTransferRow(transfer)
+                            }
+                            if !snap.hubQueuedBundles.isEmpty {
+                                hubBufferSection(snap)
                             }
                             ForEach(snap.recentReceived.prefix(15)) { item in
                                 receivedRow(item)
@@ -1075,6 +1081,41 @@ private struct FerryMainQueueView: View {
         }
         .buttonStyle(.plain)
         .help(tip)
+    }
+
+    private func hubBufferSection(_ snap: DaemonStateSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("HUB BUFFER · \(snap.hubQueuedCount) WAITING")
+                    .font(.system(size: 10, weight: .semibold))
+                    .tracking(1.4)
+                    .foregroundStyle(Xorvo.accent)
+                Spacer()
+                Text(formatBytes(snap.hubQueuedBytes))
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(Xorvo.muted)
+            }
+            ForEach(snap.hubQueuedBundles.prefix(5)) { item in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("\(item.senderName) → \(item.targetName)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Xorvo.ink)
+                        .lineLimit(1)
+                    Text("· \(item.summary)")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Xorvo.muted)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer()
+                    Text(relativeAge(item.createdAt))
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(Xorvo.muted)
+                }
+            }
+        }
+        .padding(.horizontal, Xorvo.inset)
+        .padding(.vertical, 10)
+        .background(Xorvo.panel)
     }
 
     private func joinRequestRow(_ req: PendingJoinSummary, fleetName: String) -> some View {
@@ -1477,6 +1518,14 @@ private struct FerrySettingsInlineView: View {
                             Toggle("This Mac can approve join requests", isOn: Binding(
                                 get: { snap.canApproveJoins },
                                 set: { model.updateFleetConfig(canApproveJoins: $0) }
+                            ))
+                            .toggleStyle(.switch)
+                            .font(.system(size: 13))
+                            .foregroundStyle(Xorvo.readInk)
+
+                            Toggle("Act as Fleet Hub (buffer offline transfers · 10 GiB / 7d)", isOn: Binding(
+                                get: { snap.fleetHub },
+                                set: { model.updateFleetConfig(fleetHub: $0) }
                             ))
                             .toggleStyle(.switch)
                             .font(.system(size: 13))

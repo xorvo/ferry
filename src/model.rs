@@ -255,6 +255,16 @@ pub struct Config {
     pub fleet_visible: bool,
     #[serde(default = "default_can_approve_joins")]
     pub can_approve_joins: bool,
+    #[serde(default = "default_fleet_hub")]
+    pub fleet_hub: bool,
+    #[serde(default = "default_hub_max_bytes")]
+    pub hub_max_bytes: u64,
+    #[serde(default = "default_hub_ttl_secs")]
+    pub hub_ttl_secs: u64,
+    #[serde(default = "default_hub_notify_cheers")]
+    pub hub_notify_cheers: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_notify_cmd: Option<String>,
     #[serde(default)]
     pub folders: BTreeMap<String, PathBuf>,
     #[serde(default)]
@@ -275,6 +285,22 @@ fn default_can_approve_joins() -> bool {
     crate::desktop::has_gui_session()
 }
 
+fn default_fleet_hub() -> bool {
+    true
+}
+
+fn default_hub_max_bytes() -> u64 {
+    crate::hub::DEFAULT_HUB_MAX_BYTES
+}
+
+fn default_hub_ttl_secs() -> u64 {
+    crate::hub::DEFAULT_HUB_TTL_SECS
+}
+
+fn default_hub_notify_cheers() -> bool {
+    true
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -285,6 +311,11 @@ impl Default for Config {
             fleet_name: None,
             fleet_visible: default_fleet_visible(),
             can_approve_joins: default_can_approve_joins(),
+            fleet_hub: default_fleet_hub(),
+            hub_max_bytes: default_hub_max_bytes(),
+            hub_ttl_secs: default_hub_ttl_secs(),
+            hub_notify_cheers: default_hub_notify_cheers(),
+            hub_notify_cmd: None,
             folders: BTreeMap::new(),
             defaults: BTreeMap::new(),
             blocked_devices: BTreeSet::new(),

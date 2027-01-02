@@ -22,17 +22,20 @@ struct FerryApp: App {
             .task {
                 Self.cleanupStaleTempFiles()
                 store.reload()
-                server.start()
+                discovery.onHubsDiscovered = { [weak server] hubs in
+                    server?.pullPendingFromHubs(hubs)
+                }
+                server.prepareForForeground()
                 discovery.start()
             }
             .onChange(of: scenePhase) { _, phase in
                 switch phase {
                 case .active:
                     store.reload()
-                    server.start()
+                    server.prepareForForeground()
                     discovery.start()
                 case .background:
-                    server.stop()
+                    server.prepareForBackground()
                     discovery.stop()
                 default:
                     break

@@ -57,6 +57,11 @@ class FerryApp : Application() {
                 discovery.unregisterAdvertisement()
             }
         }
+        discovery.onHubsDiscovered = { hubs ->
+            appScope.launch {
+                server.pullPendingFromHubs(hubs)
+            }
+        }
         checkUpdatesSilently()
     }
 

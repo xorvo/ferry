@@ -279,6 +279,7 @@ mod tests {
             fleet_name: Some("Test Fleet".into()),
             fleet_visible: true,
             can_approve_joins: true,
+            can_buffer: true,
             ips: vec!["192.168.50.117".into()],
             policy: crate::model::Policy::Ask,
             inviting: false,

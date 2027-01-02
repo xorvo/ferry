@@ -24,6 +24,9 @@ public final class FerryServer: ObservableObject {
     private let queue = DispatchQueue(label: "com.xorvo.ferry.server", qos: .userInitiated)
     private let engine = ServerEngine()
     private var sweepTimer: Timer?
+    private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var pendingBackgroundStop = false
+    private var isPullingFromHubs = false
 
     public init(store: FerryStore = .shared) {
         self.store = store
@@ -52,7 +55,13 @@ public final class FerryServer: ObservableObject {
                 },
                 onIncomingProgress: { [weak self] prog in
                     Task { @MainActor [weak self] in
-                        self?.incomingTransfer = prog
+                        guard let self else { return }
+                        self.incomingTransfer = prog
+                        if prog == nil && self.pendingBackgroundStop {
+                            self.pendingBackgroundStop = false
+                            self.stop()
+                            self.endBackgroundGrace()
+                        }
                     }
                 },
                 onArrival: { [weak self] rec in
@@ -122,6 +131,252 @@ public final class FerryServer: ObservableObject {
             self.lastError = error.localizedDescription
             self.statusMessage = "Failed to start"
         }
+    }
+
+    public func prepareForForeground() {
+        pendingBackgroundStop = false
+        endBackgroundGrace()
+        start()
+    }
+
+    public func prepareForBackground() {
+        if incomingTransfer != nil {
+            pendingBackgroundStop = true
+            beginBackgroundGrace()
+        } else {
+            stop()
+        }
+    }
+
+    private func beginBackgroundGrace() {
+        guard bgTaskID == .invalid else { return }
+        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "FerryReceiveGrace") { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.pendingBackgroundStop = false
+                self.stop()
+                self.endBackgroundGrace()
+            }
+        }
+    }
+
+    private func endBackgroundGrace() {
+        guard bgTaskID != .invalid else { return }
+        let id = bgTaskID
+        bgTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+
+    /// Automatically pulls any pending buffered transfers addressed to this iPhone from online Fleet Hubs.
+    public func pullPendingFromHubs(_ hubs: [FerryPeer]) {
+        guard !isPullingFromHubs, let fk = store.fleetKey else { return }
+        let targetHubs = hubs.filter { $0.online && $0.fleetVerified && $0.canBuffer }
+        guard !targetHubs.isEmpty else { return }
+        isPullingFromHubs = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isPullingFromHubs = false }
+            for hub in targetHubs {
+                await self.pullFromSingleHub(hub, fleetKey: fk)
+            }
+        }
+    }
+
+    private func pullFromSingleHub(_ hub: FerryPeer, fleetKey: FleetKey) async {
+        let client = FerryClient(
+            host: hub.host,
+            port: hub.port,
+            deviceID: store.deviceID,
+            fleetKey: fleetKey,
+            timeout: 120,
+            resourceTimeout: 3600
+        )
+        guard let pending = try? await client.getHubPending(), !pending.bundles.isEmpty else {
+            return
+        }
+        let fm = FileManager.default
+        for bundle in pending.bundles {
+            let isTemp = bundle.destination.isTemporary
+            let destDir = isTemp ? FerryStore.temporaryDirectory : FerryStore.inboxDirectory
+            let subdirName = isTemp ? "Temporary" : "Inbox"
+            var expiresAt: UInt64?
+            if case .temporary(let lt) = bundle.destination {
+                expiresAt = UInt64(Date().timeIntervalSince1970) + lt.seconds
+            }
+            let senderLabel = "\(bundle.senderName) (via \(pending.hubName))"
+
+            switch bundle.kind {
+            case .text:
+                if let text = bundle.text {
+                    UIPasteboard.general.string = text
+                    var relPath: String?
+                    if bundle.save == true {
+                        let fmt = DateFormatter()
+                        fmt.dateFormat = "yyyyMMdd-HHmmss"
+                        let baseName = "Note-\(fmt.string(from: Date())).txt"
+                        let finalURL = Self.dedupURL(in: destDir, requested: baseName)
+                        if (try? Data(text.utf8).write(to: finalURL, options: .atomic)) != nil {
+                            relPath = "\(subdirName)/\(finalURL.lastPathComponent)"
+                        }
+                    }
+                    let rec = ReceivedRecord(
+                        id: FerryCrypto.randomHex(8),
+                        timestamp: Date(),
+                        senderName: senderLabel,
+                        kind: "text",
+                        title: String(text.split(separator: "\n").first ?? Substring(text.prefix(60))),
+                        relativePath: relPath,
+                        textContent: text,
+                        size: bundle.totalBytes,
+                        isTemporary: isTemp,
+                        expiresAt: expiresAt
+                    )
+                    store.addReceived(rec)
+                    lastArrival = rec
+                }
+                try? await client.ackHubBundle(bundleID: bundle.bundleID)
+
+            case .files:
+                var ok = true
+                var downloaded: [(name: String, tmpURL: URL, size: UInt64)] = []
+                var doneBytes: Int64 = 0
+                for (idx, item) in bundle.items.enumerated() {
+                    incomingTransfer = IncomingProgress(
+                        senderName: senderLabel,
+                        currentFile: item.path,
+                        bytesReceived: doneBytes,
+                        totalBytes: Int64(max(1, bundle.totalBytes)),
+                        bytesPerSecond: 0,
+                        itemIndex: idx,
+                        totalItems: bundle.items.count
+                    )
+                    let tmp = fm.temporaryDirectory.appendingPathComponent("ferry-hub-\(UUID().uuidString)-\(idx)")
+                    do {
+                        let sz = try await client.downloadHubItem(
+                            bundleID: bundle.bundleID,
+                            index: item.index,
+                            expectedSHA256: item.sha256,
+                            to: tmp
+                        )
+                        doneBytes += Int64(sz)
+                        downloaded.append((item.path, tmp, sz))
+                    } catch {
+                        ok = false
+                        break
+                    }
+                }
+                incomingTransfer = nil
+                guard ok else {
+                    for d in downloaded { try? fm.removeItem(at: d.tmpURL) }
+                    continue
+                }
+                var lastRec: ReceivedRecord?
+                for d in downloaded {
+                    let finalURL = Self.dedupURL(in: destDir, requested: d.name)
+                    if (try? fm.moveItem(at: d.tmpURL, to: finalURL)) != nil {
+                        let rec = ReceivedRecord(
+                            id: FerryCrypto.randomHex(8),
+                            timestamp: Date(),
+                            senderName: senderLabel,
+                            kind: "file",
+                            title: finalURL.lastPathComponent,
+                            relativePath: "\(subdirName)/\(finalURL.lastPathComponent)",
+                            textContent: nil,
+                            size: d.size,
+                            isTemporary: isTemp,
+                            expiresAt: expiresAt
+                        )
+                        store.addReceived(rec)
+                        lastRec = rec
+                    } else {
+                        try? fm.removeItem(at: d.tmpURL)
+                    }
+                }
+                if let lastRec { lastArrival = lastRec }
+                try? await client.ackHubBundle(bundleID: bundle.bundleID)
+
+            case .folder:
+                let rootName = bundle.rootName ?? "Folder"
+                let stagingDir = destDir.appendingPathComponent(".ferry-hub-dir-\(bundle.bundleID)", isDirectory: true)
+                try? fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                for empty in bundle.emptyDirs ?? [] where FerryValidation.isValidRelPath(empty) {
+                    try? fm.createDirectory(at: stagingDir.appendingPathComponent(empty, isDirectory: true), withIntermediateDirectories: true)
+                }
+                var ok = true
+                var doneBytes: Int64 = 0
+                for (idx, item) in bundle.items.enumerated() {
+                    guard FerryValidation.isValidRelPath(item.path) else { ok = false; break }
+                    incomingTransfer = IncomingProgress(
+                        senderName: senderLabel,
+                        currentFile: item.path,
+                        bytesReceived: doneBytes,
+                        totalBytes: Int64(max(1, bundle.totalBytes)),
+                        bytesPerSecond: 0,
+                        itemIndex: idx,
+                        totalItems: bundle.items.count
+                    )
+                    let target = stagingDir.appendingPathComponent(item.path)
+                    try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    do {
+                        let sz = try await client.downloadHubItem(
+                            bundleID: bundle.bundleID,
+                            index: item.index,
+                            expectedSHA256: item.sha256,
+                            to: target
+                        )
+                        doneBytes += Int64(sz)
+                    } catch {
+                        ok = false
+                        break
+                    }
+                }
+                incomingTransfer = nil
+                guard ok else {
+                    try? fm.removeItem(at: stagingDir)
+                    continue
+                }
+                let finalRoot = Self.dedupFolderURL(in: destDir, rootName: rootName)
+                if (try? fm.moveItem(at: stagingDir, to: finalRoot)) != nil {
+                    let rec = ReceivedRecord(
+                        id: FerryCrypto.randomHex(8),
+                        timestamp: Date(),
+                        senderName: senderLabel,
+                        kind: "folder",
+                        title: "\(finalRoot.lastPathComponent)/ (\(bundle.items.count) files)",
+                        relativePath: "\(subdirName)/\(finalRoot.lastPathComponent)",
+                        textContent: nil,
+                        size: bundle.totalBytes,
+                        isTemporary: isTemp,
+                        expiresAt: expiresAt
+                    )
+                    store.addReceived(rec)
+                    lastArrival = rec
+                    try? await client.ackHubBundle(bundleID: bundle.bundleID)
+                } else {
+                    try? fm.removeItem(at: stagingDir)
+                }
+            }
+        }
+    }
+
+    private static func dedupURL(in dir: URL, requested: String) -> URL {
+        let fm = FileManager.default
+        for attempt in 0..<10_000 {
+            let name = FerryValidation.dedupName(requested, attempt: attempt)
+            let url = dir.appendingPathComponent(name)
+            if !fm.fileExists(atPath: url.path) { return url }
+        }
+        return dir.appendingPathComponent("\(UUID().uuidString)-\(requested)")
+    }
+
+    private static func dedupFolderURL(in dir: URL, rootName: String) -> URL {
+        let fm = FileManager.default
+        for attempt in 0..<10_000 {
+            let name = attempt == 0 ? rootName : "\(rootName) (\(attempt + 1))"
+            let url = dir.appendingPathComponent(name, isDirectory: true)
+            if !fm.fileExists(atPath: url.path) { return url }
+        }
+        return dir.appendingPathComponent("\(rootName)-\(UUID().uuidString)", isDirectory: true)
     }
 
     public func stop() {
@@ -791,6 +1046,7 @@ private final class ServerEngine {
             fleetName: visible ? store.effectiveFleetName : nil,
             fleetVisible: visible,
             canApproveJoins: visible && store.canApproveJoins,
+            canBuffer: false,
             ips: FerryServer.enumerateLocalIPv4(),
             folders: ["Inbox"],
             temporary: true,

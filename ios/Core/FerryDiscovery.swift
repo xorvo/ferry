@@ -9,6 +9,8 @@ public final class FerryDiscovery: ObservableObject {
     @Published public private(set) var nearbyFleets: [DiscoveredFleet] = []
     @Published public private(set) var isScanning: Bool = false
 
+    public var onHubsDiscovered: (([FerryPeer]) -> Void)?
+
     private let store: FerryStore
     private var browser: NWBrowser?
     private var endpointByService: [NWEndpoint: (host: String, port: UInt16, via: ReachVia)] = [:]
@@ -113,6 +115,18 @@ public final class FerryDiscovery: ObservableObject {
         }
     }
 
+    public func bestHub(excluding deviceID: String) -> FerryPeer? {
+        peers.filter { $0.online && $0.fleetVerified && $0.canBuffer && $0.deviceID != deviceID }
+            .sorted { a, b in
+                let aDesktop = (a.platform == "macos" || a.platform == "linux")
+                let bDesktop = (b.platform == "macos" || b.platform == "linux")
+                if aDesktop != bDesktop { return aDesktop }
+                if a.via != b.via { return a.via < b.via }
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            }
+            .first
+    }
+
     public func probeAddress(_ raw: String) async -> FerryPeer? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let (host, port) = Self.parseHostPort(trimmed) else { return nil }
@@ -141,6 +155,7 @@ public final class FerryDiscovery: ObservableObject {
             fleetName: info.fleetName,
             fleetVisible: info.fleetVisible ?? false,
             canApproveJoins: info.canApproveJoins ?? false,
+            canBuffer: info.canBuffer ?? false,
             ips: info.ips ?? [],
             policy: info.policy,
             inviting: info.inviting ?? false,
@@ -410,6 +425,11 @@ public final class FerryDiscovery: ObservableObject {
             return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
         }
         self.peers = sorted
+
+        let onlineHubs = sorted.filter { $0.online && $0.fleetVerified && $0.canBuffer }
+        if !onlineHubs.isEmpty {
+            onHubsDiscovered?(onlineHubs)
+        }
 
         let myFleetID = fk?.fleetID
         let fleetCandidates = sorted.filter { $0.online && !$0.fleetVerified && $0.fleetVisible && $0.fleetID != nil && $0.fleetID != myFleetID }

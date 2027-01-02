@@ -584,6 +584,239 @@ public final class FerryClient {
         return try decodeOrThrow(FleetPeersResponse.self, data: data, response: resp)
     }
 
+    // MARK: - Fleet Hub Buffer Client (/v2/hub/...)
+
+    public func sendTextViaHub(
+        targetDeviceID: String,
+        targetName: String,
+        senderName: String,
+        text: String,
+        destination: FerryDestination = .inbox,
+        save: Bool = false
+    ) async throws -> HubOfferResponse {
+        do {
+            let fp = try await ensureCertFP()
+            let offer = HubOfferRequest(
+                targetDeviceID: targetDeviceID,
+                targetName: targetName,
+                senderName: senderName,
+                destination: destination,
+                kind: .text,
+                text: text,
+                save: save
+            )
+            var req = URLRequest(url: try makeURL("/v2/hub/offers"))
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONEncoder().encode(offer)
+            applyAuth(to: &req, method: "POST", path: "/v2/hub/offers", serverCertFP: fp)
+            let (data, resp) = try await session.data(for: req)
+            return try decodeOrThrow(HubOfferResponse.self, data: data, response: resp)
+        } catch is CancellationError {
+            throw FerryClientError.cancelled
+        } catch let urlErr as URLError where urlErr.code == .cancelled || cancelled {
+            throw FerryClientError.cancelled
+        }
+    }
+
+    public func sendFilesViaHub(
+        targetDeviceID: String,
+        targetName: String,
+        senderName: String,
+        files: [FerryUploadFile],
+        destination: FerryDestination = .inbox,
+        onProgress: ((TransferProgress) -> Void)? = nil
+    ) async throws -> HubCommitResponse {
+        do {
+            let fp = try await ensureCertFP()
+            let totalBytes = files.reduce(Int64(0)) { $0 + Int64($1.size) }
+            let offer = HubOfferRequest(
+                targetDeviceID: targetDeviceID,
+                targetName: targetName,
+                senderName: senderName,
+                destination: destination,
+                kind: .files,
+                items: files.map { OfferItem(path: $0.filename, size: $0.size) }
+            )
+            var offerReq = URLRequest(url: try makeURL("/v2/hub/offers"))
+            offerReq.httpMethod = "POST"
+            offerReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            offerReq.httpBody = try JSONEncoder().encode(offer)
+            applyAuth(to: &offerReq, method: "POST", path: "/v2/hub/offers", serverCertFP: fp)
+
+            let (offerData, offerResp) = try await session.data(for: offerReq)
+            let accepted = try decodeOrThrow(HubOfferResponse.self, data: offerData, response: offerResp)
+            guard accepted.status == "accepted", let uploadToken = accepted.uploadToken else {
+                throw FerryClientError.serverError(403, "Hub did not accept buffered upload")
+            }
+            let bundleID = accepted.bundleID
+
+            var committedItems: [CommitItem] = []
+            var completedBytes: Int64 = 0
+            var totalWireSeconds: TimeInterval = 0
+
+            do {
+                for (idx, file) in files.enumerated() {
+                    if cancelled { throw FerryClientError.cancelled }
+                    onProgress?(TransferProgress(
+                        currentFile: "Preparing \(file.filename)…",
+                        bytesSent: completedBytes,
+                        totalBytes: totalBytes,
+                        bytesPerSecond: 0,
+                        itemIndex: idx,
+                        totalItems: files.count
+                    ))
+                    let fileURL = file.url
+                    let (localSHA, verifiedSize) = try await Task.detached(priority: .userInitiated) {
+                        try FerryCrypto.sha256File(url: fileURL)
+                    }.value
+                    if cancelled { throw FerryClientError.cancelled }
+                    let itemPath = "/v2/hub/bundles/\(bundleID)/items/\(idx)"
+                    var putReq = URLRequest(url: try makeURL(itemPath))
+                    putReq.httpMethod = "PUT"
+                    putReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                    putReq.setValue(String(verifiedSize), forHTTPHeaderField: "Content-Length")
+                    applyAuth(to: &putReq, method: "PUT", path: itemPath, serverCertFP: fp, uploadToken: uploadToken)
+
+                    let itemStart = Date()
+                    let baseCompleted = completedBytes
+                    let progressLock = NSLock()
+                    var lastEmit = Date.distantPast
+                    var windowStart = itemStart
+                    var windowBytes: Int64 = 0
+                    var smoothedBps: Double = 0
+
+                    delegate.onBytesSent = { sent, _ in
+                        let now = Date()
+                        progressLock.lock()
+                        let shouldEmit = now.timeIntervalSince(lastEmit) >= 0.10 || sent >= Int64(verifiedSize)
+                        let bps: Double
+                        if shouldEmit {
+                            lastEmit = now
+                            let dt = now.timeIntervalSince(windowStart)
+                            if dt >= 0.35 {
+                                let delta = max(0, sent - windowBytes)
+                                let inst = Double(delta) / dt
+                                smoothedBps = smoothedBps == 0 ? inst : (smoothedBps * 0.3 + inst * 0.7)
+                                windowStart = now
+                                windowBytes = sent
+                            }
+                            if smoothedBps > 0 {
+                                bps = smoothedBps
+                            } else {
+                                let elapsed = max(0.05, now.timeIntervalSince(itemStart))
+                                bps = Double(sent) / elapsed
+                            }
+                        } else {
+                            bps = 0
+                        }
+                        progressLock.unlock()
+                        guard shouldEmit else { return }
+                        onProgress?(TransferProgress(
+                            currentFile: file.filename,
+                            bytesSent: baseCompleted + sent,
+                            totalBytes: totalBytes,
+                            bytesPerSecond: bps,
+                            itemIndex: idx,
+                            totalItems: files.count
+                        ))
+                    }
+                    let (putData, putResp) = try await session.upload(for: putReq, fromFile: file.url)
+                    delegate.onBytesSent = nil
+                    totalWireSeconds += max(0.001, Date().timeIntervalSince(itemStart))
+                    let receipt = try decodeOrThrow(ItemUploadResponse.self, data: putData, response: putResp)
+                    guard receipt.index == idx, receipt.size == verifiedSize, receipt.sha256 == localSHA else {
+                        throw FerryClientError.hashMismatch(file.filename)
+                    }
+                    completedBytes += Int64(verifiedSize)
+                    let avgBps = Double(completedBytes) / max(0.05, totalWireSeconds)
+                    onProgress?(TransferProgress(
+                        currentFile: file.filename,
+                        bytesSent: completedBytes,
+                        totalBytes: totalBytes,
+                        bytesPerSecond: avgBps,
+                        itemIndex: idx + 1,
+                        totalItems: files.count
+                    ))
+                    committedItems.append(CommitItem(index: idx, sha256: localSHA))
+                }
+            } catch {
+                await sendHubCancelCleanup(bundleID: bundleID, uploadToken: uploadToken, serverCertFP: fp)
+                throw error
+            }
+
+            let commitPath = "/v2/hub/bundles/\(bundleID)/commit"
+            var commitReq = URLRequest(url: try makeURL(commitPath))
+            commitReq.httpMethod = "POST"
+            commitReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            commitReq.httpBody = try JSONEncoder().encode(CommitRequest(items: committedItems))
+            applyAuth(to: &commitReq, method: "POST", path: commitPath, serverCertFP: fp, uploadToken: uploadToken)
+
+            let (commitData, commitResp) = try await session.data(for: commitReq)
+            return try decodeOrThrow(HubCommitResponse.self, data: commitData, response: commitResp)
+        } catch is CancellationError {
+            throw FerryClientError.cancelled
+        } catch let urlErr as URLError where urlErr.code == .cancelled || cancelled {
+            throw FerryClientError.cancelled
+        }
+    }
+
+    private func sendHubCancelCleanup(bundleID: String, uploadToken: String, serverCertFP: String) async {
+        let cancelPath = "/v2/hub/bundles/\(bundleID)"
+        guard let url = try? makeURL(cancelPath) else { return }
+        let cleanupClient = FerryClient(host: host, port: port, deviceID: deviceID, fleetKey: fleetKey, timeout: 3, resourceTimeout: 4)
+        var delReq = URLRequest(url: url)
+        delReq.httpMethod = "DELETE"
+        cleanupClient.applyAuth(to: &delReq, method: "DELETE", path: cancelPath, serverCertFP: serverCertFP, uploadToken: uploadToken)
+        _ = try? await cleanupClient.session.data(for: delReq)
+    }
+
+    public func getHubPending() async throws -> HubPendingResponse {
+        let fp = try await ensureCertFP()
+        var req = URLRequest(url: try makeURL("/v2/hub/pending"))
+        req.httpMethod = "GET"
+        applyAuth(to: &req, method: "GET", path: "/v2/hub/pending", serverCertFP: fp)
+        let (data, resp) = try await session.data(for: req)
+        return try decodeOrThrow(HubPendingResponse.self, data: data, response: resp)
+    }
+
+    public func downloadHubItem(bundleID: String, index: Int, expectedSHA256: String, to destinationURL: URL) async throws -> UInt64 {
+        let fp = try await ensureCertFP()
+        let path = "/v2/hub/bundles/\(bundleID)/items/\(index)"
+        var req = URLRequest(url: try makeURL(path))
+        req.httpMethod = "GET"
+        applyAuth(to: &req, method: "GET", path: path, serverCertFP: fp)
+        let (tmpURL, resp) = try await session.download(for: req)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            try? FileManager.default.removeItem(at: tmpURL)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
+            throw FerryClientError.serverError(code, "Hub item download failed (HTTP \(code))")
+        }
+        let (actualSHA, size) = try await Task.detached(priority: .userInitiated) {
+            try FerryCrypto.sha256File(url: tmpURL)
+        }.value
+        guard FerryCrypto.constantTimeEqualHex(actualSHA, expectedSHA256) else {
+            try? FileManager.default.removeItem(at: tmpURL)
+            throw FerryClientError.hashMismatch("item \(index)")
+        }
+        try? FileManager.default.removeItem(at: destinationURL)
+        try FileManager.default.moveItem(at: tmpURL, to: destinationURL)
+        return size
+    }
+
+    public func ackHubBundle(bundleID: String) async throws {
+        let fp = try await ensureCertFP()
+        let path = "/v2/hub/bundles/\(bundleID)/ack"
+        var req = URLRequest(url: try makeURL(path))
+        req.httpMethod = "POST"
+        applyAuth(to: &req, method: "POST", path: path, serverCertFP: fp)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let msg = (try? JSONDecoder().decode(ErrorResponse.self, from: data))?.error ?? "Hub ack failed"
+            throw FerryClientError.serverError((resp as? HTTPURLResponse)?.statusCode ?? 500, msg)
+        }
+    }
+
     public func submitFleetJoinRequest(
         requestID: String,
         myName: String,
